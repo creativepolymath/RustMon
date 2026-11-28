@@ -28,6 +28,8 @@ pub struct Config {
     pub hidden_sensors: Vec<String>,
     /// Hide fans reading 0 rpm (usually empty motherboard headers).
     pub hide_stopped_fans: bool,
+    /// Panels side by side in a strip instead of stacked in a column.
+    pub horizontal: bool,
 }
 
 impl Default for Config {
@@ -48,6 +50,7 @@ impl Default for Config {
             sensor_exclude: Vec::new(),
             hidden_sensors: Vec::new(),
             hide_stopped_fans: true,
+            horizontal: false,
         }
     }
 }
@@ -108,6 +111,7 @@ impl Config {
                         v.split('|').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
                 }
                 "hide_stopped_fans" => c.hide_stopped_fans = parse_bool(v).unwrap_or(c.hide_stopped_fans),
+                "layout" => c.horizontal = v.eq_ignore_ascii_case("horizontal"),
                 _ => {}
             }
         }
@@ -128,7 +132,7 @@ impl Config {
              # Restart RustMon after editing this file by hand.\n\
              x = {}\ny = {}\nwidth = {}\nchart_height = {}\nopacity = {}\ntopmost = {}\ntransparent_bg = {}\n\
              show_in_taskbar = {}\nlocked = {}\nfahrenheit = {}\ninterval_ms = {}\n\
-             sensor_include = {}\nsensor_exclude = {}\nhidden_sensors = {}\nhide_stopped_fans = {}\n",
+             sensor_include = {}\nsensor_exclude = {}\nhidden_sensors = {}\nhide_stopped_fans = {}\nlayout = {}\n",
             pos(self.x),
             pos(self.y),
             self.width,
@@ -144,6 +148,7 @@ impl Config {
             self.sensor_exclude.join(", "),
             self.hidden_sensors.join(" | "),
             self.hide_stopped_fans,
+            if self.horizontal { "horizontal" } else { "vertical" },
         );
         let _ = std::fs::write(p, text);
     }

@@ -32,6 +32,8 @@ const ID_OPEN_CFG: usize = 6;
 const ID_EXIT: usize = 7;
 const ID_RESCAN: usize = 8;
 const ID_STOPPED_FANS: usize = 9;
+const ID_LAYOUT_VERTICAL: usize = 10;
+const ID_LAYOUT_HORIZONTAL: usize = 11;
 const ID_TEMP_SENSOR: usize = 5000; // + index into snapshot temps
 const ID_FAN_SENSOR: usize = 7000; // + index into snapshot fans
 const ID_OPACITY: usize = 100; // + percent
@@ -48,6 +50,22 @@ const TITLE_H: i32 = 20;
 const ROW_H: i32 = 20;
 const FOOTER_H: i32 = 18;
 const HISTORY: usize = 1200;
+
+/// The panels the window is built from; `layout()` decides where each one goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sec {
+    Header,
+    Footer,
+    /// Horizontal layout only: header + footer folded into one top strip
+    Status,
+    Cpu,
+    Gpu,
+    Npu,
+    Net,
+    Mem,
+    Temps,
+    Fans,
+}
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -122,7 +140,7 @@ struct App {
     font: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
-    height: i32,
+    win_size: (i32, i32),
 }
 
 thread_local! {
@@ -138,10 +156,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 impl App {
     fn px(&self, v: i32) -> i32 {
         (v * self.dpi as i32 + 48) / 96
-    }
-
-    fn width_px(&self) -> i32 {
-        self.px(self.cfg.width)
     }
 
     fn make_fonts(&mut self) {
@@ -177,26 +191,96 @@ impl App {
         }
     }
 
-    fn measure(&self) -> i32 {
+    /// Height of one section in 96-DPI pixels.
+    fn sec_h(&self, sec: Sec) -> i32 {
         let s = &self.snap;
         let ch = self.cfg.chart_height;
-        let mut y = PAD + HEADER_H + GAP;
-        y += ch + if s.cores.is_empty() { 0 } else { 3 + CORE_H } + GAP; // CPU
-        y += if s.gpu.is_some() { ch } else { ROW_H } + GAP; // GPU
-        if s.npu.is_some() {
-            y += ch + GAP; // NPU
+        match sec {
+            Sec::Header | Sec::Status => HEADER_H,
+            Sec::Footer => FOOTER_H,
+            Sec::Cpu => ch + if s.cores.is_empty() { 0 } else { 3 + CORE_H },
+            Sec::Gpu => {
+                if s.gpu.is_some() {
+                    ch
+                } else {
+                    ROW_H
+                }
+            }
+            Sec::Npu | Sec::Net => ch,
+            Sec::Mem => BAR_H,
+            Sec::Temps => TITLE_H + ROW_H * self.visible_temps().len().max(1) as i32,
+            Sec::Fans => TITLE_H + ROW_H * self.visible_fans().len().max(1) as i32,
         }
-        y += ch + GAP; // network
-        y += BAR_H + GAP; // memory
-        y += TITLE_H + ROW_H * self.visible_temps().len().max(1) as i32 + GAP;
-        let fans = self.visible_fans().len() as i32;
-        if fans > 0 {
-            y += TITLE_H + ROW_H * fans + GAP;
-        } else if !s.fan_capable {
-            y += TITLE_H + ROW_H + GAP; // hint row
+    }
+
+    /// Fans get a section when there is something to show, or a hint when no source can read them.
+    fn has_fans(&self) -> bool {
+        !self.visible_fans().is_empty() || !self.snap.fan_capable
+    }
+
+    /// Where every section goes, in device pixels, plus the window size.
+    /// Vertical: one column (GKrellM style). Horizontal: a status strip on top and one
+    /// column per monitor beside each other; each column is `width` wide.
+    fn layout(&self) -> (i32, i32, Vec<(Sec, RECT)>) {
+        let (pad, gap) = (self.px(PAD), self.px(GAP));
+        let colw = self.px(self.cfg.width) - 2 * pad;
+        let mut out = Vec::new();
+
+        let mut columns: Vec<Vec<Sec>> = vec![vec![Sec::Cpu], vec![Sec::Gpu]];
+        if self.snap.npu.is_some() {
+            columns.push(vec![Sec::Npu]);
         }
-        y += FOOTER_H + PAD;
-        self.px(y)
+        columns.push(vec![Sec::Net]);
+        columns.push(vec![Sec::Mem, Sec::Temps]);
+        if self.has_fans() {
+            columns.push(vec![Sec::Fans]);
+        }
+
+        // Stack sections top-down from y; returns the y just below the last one.
+        let stack = |secs: &[Sec], x: i32, mut y: i32, out: &mut Vec<(Sec, RECT)>| {
+            for (i, &sec) in secs.iter().enumerate() {
+                if i > 0 {
+                    y += gap;
+                }
+                let h = self.px(self.sec_h(sec));
+                out.push((sec, RECT { left: x, top: y, right: x + colw, bottom: y + h }));
+                y += h;
+            }
+            y
+        };
+
+        if self.cfg.horizontal {
+            let n = columns.len() as i32;
+            let w = 2 * pad + n * colw + (n - 1) * gap;
+            let sh = self.px(HEADER_H);
+            out.push((Sec::Status, RECT { left: pad, top: pad, right: w - pad, bottom: pad + sh }));
+            let top = pad + sh + gap;
+            let mut bottom = top;
+            for (i, col) in columns.iter().enumerate() {
+                let x = pad + i as i32 * (colw + gap);
+                bottom = bottom.max(stack(col, x, top, &mut out));
+            }
+            // Stretch single-chart columns to the strip height so all bottoms line up.
+            let has_gpu_chart = self.snap.gpu.is_some();
+            for (sec, r) in out.iter_mut() {
+                let chart = matches!(sec, Sec::Cpu | Sec::Npu | Sec::Net) || (*sec == Sec::Gpu && has_gpu_chart);
+                if chart {
+                    r.bottom = bottom;
+                }
+            }
+            (w, bottom + pad, out)
+        } else {
+            let mut secs = vec![Sec::Header];
+            secs.extend(columns.into_iter().flatten());
+            secs.push(Sec::Footer);
+            let bottom = stack(&secs, pad, pad, &mut out);
+            (2 * pad + colw, bottom + pad, out)
+        }
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let (w, h, _) = self.layout();
+        (w, h)
     }
 
     fn visible_temps(&self) -> Vec<&Reading> {
@@ -211,8 +295,8 @@ impl App {
             .collect()
     }
 
-    /// Take a fresh snapshot from the sensor thread. Returns the new height if it changed.
-    fn pull(&mut self) -> Option<i32> {
+    /// Take a fresh snapshot from the sensor thread. Returns the new window size if it changed.
+    fn pull(&mut self) -> Option<(i32, i32)> {
         let s = self.shared.lock().unwrap().take()?;
         for (hist, v) in [
             (&mut self.cpu_hist, s.cpu),
@@ -227,10 +311,10 @@ impl App {
             }
         }
         self.snap = s;
-        let h = self.measure();
-        (h != self.height).then(|| {
-            self.height = h;
-            h
+        let size = self.size();
+        (size != self.win_size).then(|| {
+            self.win_size = size;
+            size
         })
     }
 
@@ -242,162 +326,166 @@ impl App {
         }
     }
 
+    fn uptime(&self) -> String {
+        let secs = unsafe { GetTickCount64() } / 1000;
+        let (d, hr, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
+        if d > 0 {
+            format!("up {d}d {hr}h {m:02}m")
+        } else {
+            format!("up {hr}h {m:02}m")
+        }
+    }
+
     unsafe fn paint(&self, hdc: HDC, w: i32, h: i32) {
         let t = Theme::new(self.cfg.transparent_bg);
-        let shadow = self.cfg.transparent_bg;
-        let s = &self.snap;
         SetBkMode(hdc, TRANSPARENT);
-
         fill(hdc, RECT { left: 0, top: 0, right: w, bottom: h }, t.bg);
         if !self.cfg.transparent_bg {
             frame(hdc, RECT { left: 0, top: 0, right: w, bottom: h }, t.frame);
         }
+        for (sec, r) in self.layout().2 {
+            self.draw(hdc, sec, r, &t);
+        }
+    }
 
-        let (x0, x1) = (self.px(PAD), w - self.px(PAD));
-        let row = |y: i32, hh: i32| RECT { left: x0 + self.px(2), top: y, right: x1 - self.px(2), bottom: y + hh };
-        let mut y = self.px(PAD);
-
-        // Header: host name + clock
-        let hh = self.px(HEADER_H);
-        SelectObject(hdc, self.font_bold.into());
-        text(hdc, &self.host, row(y, hh), DT_LEFT, t.text, shadow);
-        let st = GetLocalTime();
-        SelectObject(hdc, self.font.into());
-        text(hdc, &format!("{:02}:{:02}", st.wHour, st.wMinute), row(y, hh), DT_RIGHT, t.dim, shadow);
-        y += hh + self.px(GAP);
-
-        // CPU chart + per-core strip
-        let ch = self.px(self.cfg.chart_height);
-        let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
-        self.chart_base(hdc, r, &t);
-        self.series(hdc, r, &self.cpu_hist, 100.0, t.cpu, Some(t.cpu_fill));
-        frame(hdc, r, t.frame);
-        self.chart_labels(hdc, r, 0, "CPU", &format!("{:.0}%", s.cpu), t.text);
-        y += ch;
-        if !s.cores.is_empty() {
-            y += self.px(3);
-            let n = s.cores.len() as i32;
-            let cw = x1 - x0;
-            let bh = self.px(CORE_H);
-            let fill_b = CreateSolidBrush(t.cpu);
-            let bg_b = CreateSolidBrush(t.chart_bg);
-            for (i, v) in s.cores.iter().enumerate() {
-                let i = i as i32;
-                let (l, r) = (x0 + i * cw / n, x0 + (i + 1) * cw / n - 1);
-                let r = r.max(l + 1);
-                FillRect(hdc, &RECT { left: l, top: y, right: r, bottom: y + bh }, bg_b);
-                let fh = ((v / 100.0) * bh as f32).round() as i32;
-                if fh > 0 {
-                    FillRect(hdc, &RECT { left: l, top: y + bh - fh, right: r, bottom: y + bh }, fill_b);
+    unsafe fn draw(&self, hdc: HDC, sec: Sec, r: RECT, t: &Theme) {
+        let shadow = self.cfg.transparent_bg;
+        let s = &self.snap;
+        // Text rows are inset slightly from the section edges.
+        let inset = RECT { left: r.left + self.px(2), right: r.right - self.px(2), ..r };
+        let clock = || {
+            let st = GetLocalTime();
+            format!("{:02}:{:02}", st.wHour, st.wMinute)
+        };
+        match sec {
+            Sec::Header => {
+                SelectObject(hdc, self.font_bold.into());
+                text(hdc, &self.host, inset, DT_LEFT, t.text, shadow);
+                SelectObject(hdc, self.font.into());
+                text(hdc, &clock(), inset, DT_RIGHT, t.dim, shadow);
+            }
+            Sec::Footer => {
+                SelectObject(hdc, self.font_small.into());
+                text(hdc, &self.uptime(), inset, DT_LEFT, t.dim, shadow);
+                text(hdc, s.source, inset, DT_RIGHT, t.dim, shadow);
+            }
+            Sec::Status => {
+                // Horizontal mode: header and footer folded into one strip.
+                SelectObject(hdc, self.font_bold.into());
+                text(hdc, &self.host, inset, DT_LEFT, t.text, shadow);
+                SelectObject(hdc, self.font.into());
+                text(hdc, &clock(), inset, DT_RIGHT, t.dim, shadow);
+                SelectObject(hdc, self.font_small.into());
+                let mid = format!("{}   \u{00b7}   {}", self.uptime(), s.source);
+                text(hdc, &mid, inset, DT_CENTER, t.dim, shadow);
+            }
+            Sec::Cpu => {
+                // Chart fills the section above the per-core strip (taller when stretched).
+                let strip = if s.cores.is_empty() { 0 } else { self.px(3 + CORE_H) };
+                let c = RECT { bottom: r.bottom - strip, ..r };
+                self.chart_base(hdc, c, t);
+                self.series(hdc, c, &self.cpu_hist, 100.0, t.cpu, Some(t.cpu_fill));
+                frame(hdc, c, t.frame);
+                self.chart_labels(hdc, c, 0, "CPU", &format!("{:.0}%", s.cpu), t.text);
+                if !s.cores.is_empty() {
+                    let y = c.bottom + self.px(3);
+                    let n = s.cores.len() as i32;
+                    let cw = r.right - r.left;
+                    let bh = self.px(CORE_H);
+                    let fill_b = CreateSolidBrush(t.cpu);
+                    let bg_b = CreateSolidBrush(t.chart_bg);
+                    for (i, v) in s.cores.iter().enumerate() {
+                        let i = i as i32;
+                        let (l, rr) = (r.left + i * cw / n, r.left + (i + 1) * cw / n - 1);
+                        let rr = rr.max(l + 1);
+                        FillRect(hdc, &RECT { left: l, top: y, right: rr, bottom: y + bh }, bg_b);
+                        let fh = ((v / 100.0) * bh as f32).round() as i32;
+                        if fh > 0 {
+                            FillRect(hdc, &RECT { left: l, top: y + bh - fh, right: rr, bottom: y + bh }, fill_b);
+                        }
+                    }
+                    let _ = DeleteObject(fill_b.into());
+                    let _ = DeleteObject(bg_b.into());
                 }
             }
-            let _ = DeleteObject(fill_b.into());
-            let _ = DeleteObject(bg_b.into());
-            y += bh;
+            Sec::Gpu => match s.gpu {
+                Some(g) => {
+                    self.chart_base(hdc, r, t);
+                    self.series(hdc, r, &self.gpu_hist, 100.0, t.gpu, Some(t.gpu_fill));
+                    frame(hdc, r, t.frame);
+                    self.chart_labels(hdc, r, 0, "GPU", &format!("{:.0}%", g), t.text);
+                }
+                None => {
+                    SelectObject(hdc, self.font_bold.into());
+                    text(hdc, "GPU", inset, DT_LEFT, t.text, shadow);
+                    SelectObject(hdc, self.font.into());
+                    text(hdc, "n/a", inset, DT_RIGHT, t.dim, shadow);
+                }
+            },
+            Sec::Npu => {
+                self.chart_base(hdc, r, t);
+                self.series(hdc, r, &self.npu_hist, 100.0, t.npu, Some(t.npu_fill));
+                frame(hdc, r, t.frame);
+                self.chart_labels(hdc, r, 0, "NPU", &format!("{:.0}%", s.npu.unwrap_or(0.0)), t.text);
+            }
+            Sec::Net => {
+                // Download filled, upload as a line, auto-scaled to the visible peak.
+                let visible = (r.right - r.left - 2).max(0) as usize;
+                let peak = self
+                    .rx_hist
+                    .iter()
+                    .rev()
+                    .take(visible)
+                    .chain(self.tx_hist.iter().rev().take(visible))
+                    .fold(0.0f32, |a, &b| a.max(b));
+                let scale = nice_scale(peak);
+                self.chart_base(hdc, r, t);
+                self.series(hdc, r, &self.rx_hist, scale, t.rx, Some(t.rx_fill));
+                self.series(hdc, r, &self.tx_hist, scale, t.tx, None);
+                frame(hdc, r, t.frame);
+                self.chart_labels(hdc, r, 0, "NET", &format!("\u{2193} {}", fmt_rate(s.net_rx)), t.rx);
+                self.chart_labels(hdc, r, 1, "", &format!("\u{2191} {}", fmt_rate(s.net_tx)), t.tx);
+                SelectObject(hdc, self.font_small.into());
+                let sr = RECT { left: r.left + self.px(4), top: r.bottom - self.px(16), right: r.right, bottom: r.bottom - self.px(1) };
+                text(hdc, &format!("scale {}", fmt_rate(scale)), sr, DT_LEFT, t.dim, true);
+            }
+            Sec::Mem => {
+                fill(hdc, r, t.chart_bg);
+                if s.mem_total > 0 {
+                    let fw = ((s.mem_used as f64 / s.mem_total as f64) * (r.right - r.left) as f64) as i32;
+                    fill(hdc, RECT { right: r.left + fw, ..r }, t.mem_fill);
+                }
+                frame(hdc, r, t.frame);
+                let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+                self.chart_labels(hdc, r, 0, "MEM", &format!("{:.1} / {:.1} G", gb(s.mem_used), gb(s.mem_total)), t.text);
+            }
+            Sec::Temps => {
+                let temps = self.visible_temps();
+                self.list(hdc, inset, "Temperatures", &temps, "none", t, |r| (self.fmt_temp(r.value), temp_color(r.value)));
+            }
+            Sec::Fans => {
+                let fans = self.visible_fans();
+                self.list(hdc, inset, "Fans", &fans, "needs LibreHardwareMonitor", t, |r| {
+                    let v = if r.unit == "%" { format!("{:.0}%", r.value) } else { format!("{:.0} rpm", r.value) };
+                    (v, t.text)
+                });
+            }
         }
-        y += self.px(GAP);
-
-        // GPU
-        if let Some(g) = s.gpu {
-            let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
-            self.chart_base(hdc, r, &t);
-            self.series(hdc, r, &self.gpu_hist, 100.0, t.gpu, Some(t.gpu_fill));
-            frame(hdc, r, t.frame);
-            self.chart_labels(hdc, r, 0, "GPU", &format!("{:.0}%", g), t.text);
-            y += ch;
-        } else {
-            let rh = self.px(ROW_H);
-            SelectObject(hdc, self.font_bold.into());
-            text(hdc, "GPU", row(y, rh), DT_LEFT, t.text, shadow);
-            SelectObject(hdc, self.font.into());
-            text(hdc, "n/a", row(y, rh), DT_RIGHT, t.dim, shadow);
-            y += rh;
-        }
-        y += self.px(GAP);
-
-        // NPU (only on machines that have one)
-        if let Some(n) = s.npu {
-            let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
-            self.chart_base(hdc, r, &t);
-            self.series(hdc, r, &self.npu_hist, 100.0, t.npu, Some(t.npu_fill));
-            frame(hdc, r, t.frame);
-            self.chart_labels(hdc, r, 0, "NPU", &format!("{:.0}%", n), t.text);
-            y += ch + self.px(GAP);
-        }
-
-        // Network: download filled, upload as a line, auto-scaled to the visible peak.
-        let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
-        let visible = (r.right - r.left - 2).max(0) as usize;
-        let peak = self
-            .rx_hist
-            .iter()
-            .rev()
-            .take(visible)
-            .chain(self.tx_hist.iter().rev().take(visible))
-            .fold(0.0f32, |a, &b| a.max(b));
-        let scale = nice_scale(peak);
-        self.chart_base(hdc, r, &t);
-        self.series(hdc, r, &self.rx_hist, scale, t.rx, Some(t.rx_fill));
-        self.series(hdc, r, &self.tx_hist, scale, t.tx, None);
-        frame(hdc, r, t.frame);
-        self.chart_labels(hdc, r, 0, "NET", &format!("\u{2193} {}", fmt_rate(s.net_rx)), t.rx);
-        self.chart_labels(hdc, r, 1, "", &format!("\u{2191} {}", fmt_rate(s.net_tx)), t.tx);
-        SelectObject(hdc, self.font_small.into());
-        let sr = RECT { left: r.left + self.px(4), top: r.bottom - self.px(16), right: r.right, bottom: r.bottom - self.px(1) };
-        text(hdc, &format!("scale {}", fmt_rate(scale)), sr, DT_LEFT, t.dim, true);
-        y += ch + self.px(GAP);
-
-        // Memory bar
-        let bh = self.px(BAR_H);
-        let r = RECT { left: x0, top: y, right: x1, bottom: y + bh };
-        fill(hdc, r, t.chart_bg);
-        if s.mem_total > 0 {
-            let fw = ((s.mem_used as f64 / s.mem_total as f64) * (x1 - x0) as f64) as i32;
-            fill(hdc, RECT { right: x0 + fw, ..r }, t.mem_fill);
-        }
-        frame(hdc, r, t.frame);
-        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-        self.chart_labels(hdc, r, 0, "MEM", &format!("{:.1} / {:.1} G", gb(s.mem_used), gb(s.mem_total)), t.text);
-        y += bh + self.px(GAP);
-
-        // Temperatures
-        let temps = self.visible_temps();
-        y = self.list(hdc, y, "Temperatures", &temps, "none", &t, |r| (self.fmt_temp(r.value), temp_color(r.value)));
-        y += self.px(GAP);
-
-        // Fans: only when a fan-capable source is present, with a hint otherwise.
-        let fans = self.visible_fans();
-        if !fans.is_empty() || !s.fan_capable {
-            let hint = "needs LibreHardwareMonitor";
-            y = self.list(hdc, y, "Fans", &fans, hint, &t, |r| {
-                let v = if r.unit == "%" { format!("{:.0}%", r.value) } else { format!("{:.0} rpm", r.value) };
-                (v, t.text)
-            });
-            y += self.px(GAP);
-        }
-
-        // Footer: uptime + data source
-        let fh = self.px(FOOTER_H);
-        let secs = GetTickCount64() / 1000;
-        let (d, hr, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
-        let up = if d > 0 { format!("up {d}d {hr}h {m:02}m") } else { format!("up {hr}h {m:02}m") };
-        SelectObject(hdc, self.font_small.into());
-        text(hdc, &up, row(y, fh), DT_LEFT, t.dim, shadow);
-        text(hdc, s.source, row(y, fh), DT_RIGHT, t.dim, shadow);
     }
 
     unsafe fn list(
         &self,
         hdc: HDC,
-        mut y: i32,
+        area: RECT,
         title: &str,
         items: &[&Reading],
         empty_msg: &str,
         t: &Theme,
         val: impl Fn(&Reading) -> (String, COLORREF),
-    ) -> i32 {
+    ) {
         let shadow = self.cfg.transparent_bg;
-        let (x0, x1) = (self.px(PAD + 2), self.width_px() - self.px(PAD + 2));
+        let (x0, x1) = (area.left, area.right);
+        let mut y = area.top;
         let th = self.px(TITLE_H);
         let rh = self.px(ROW_H);
         SelectObject(hdc, self.font_bold.into());
@@ -407,7 +495,7 @@ impl App {
         if items.is_empty() {
             SelectObject(hdc, self.font_small.into());
             text(hdc, empty_msg, RECT { left: x0, top: y, right: x1, bottom: y + rh }, DT_LEFT | DT_END_ELLIPSIS, t.dim, shadow);
-            return y + rh;
+            return;
         }
         for &it in items {
             let (v, c) = val(it);
@@ -419,7 +507,6 @@ impl App {
             text(hdc, &it.label, lr, DT_LEFT | DT_END_ELLIPSIS, t.dim, shadow);
             y += rh;
         }
-        y
     }
 
     /// Chart background with quarter grid lines.
@@ -588,10 +675,24 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 unsafe fn resize(hwnd: HWND) {
-    if let Some((w, h)) = with_app(|a| (a.width_px(), a.measure())) {
-        with_app(|a| a.height = h);
-        let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if let Some((w, h)) = with_app(|a| {
+        a.win_size = a.size();
+        a.win_size
+    }) {
+        // Keep the whole window on its monitor (switching to horizontal makes it much wider).
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let wa = work_area_for(&r);
+        let x = r.left.min(wa.right - w).max(wa.left);
+        let y = r.top.min(wa.bottom - h).max(wa.top);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = InvalidateRect(Some(hwnd), None, false);
+        if (x, y) != (r.left, r.top) {
+            with_app(|a| {
+                a.cfg.x = x;
+                a.cfg.y = y;
+            });
+        }
     }
 }
 
@@ -647,6 +748,12 @@ unsafe fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(sub, chk(cfg.width == wd), ID_WIDTH + wd as usize, PCWSTR(label.as_ptr()));
         }
         let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Width"));
+    }
+    if let Ok(sub) = CreatePopupMenu() {
+        let radio = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(sub, radio(!cfg.horizontal), ID_LAYOUT_VERTICAL, w!("Vertical"));
+        let _ = AppendMenuW(sub, radio(cfg.horizontal), ID_LAYOUT_HORIZONTAL, w!("Horizontal"));
+        let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Layout"));
     }
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(m, chk(cfg.locked), ID_LOCK, w!("Lock position"));
@@ -708,6 +815,10 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_RESCAN => {
             with_app(|a| a.rescan.store(true, Ordering::Relaxed));
+        }
+        ID_LAYOUT_VERTICAL | ID_LAYOUT_HORIZONTAL => {
+            with_app(|a| a.cfg.horizontal = cmd == ID_LAYOUT_HORIZONTAL);
+            resize(hwnd);
         }
         ID_STOPPED_FANS => {
             with_app(|a| a.cfg.hide_stopped_fans = !a.cfg.hide_stopped_fans);
@@ -821,8 +932,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Some((w, h)) = with_app(|a| {
                     a.dpi = dpi;
                     a.make_fonts();
-                    a.height = a.measure();
-                    (a.width_px(), a.height)
+                    a.win_size = a.size();
+                    a.win_size
                 }) {
                     let _ = SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
@@ -881,7 +992,7 @@ fn main() -> Result<()> {
                 font: HFONT::default(),
                 font_bold: HFONT::default(),
                 font_small: HFONT::default(),
-                height: 0,
+                win_size: (0, 0),
             })
         });
 
@@ -904,8 +1015,8 @@ fn main() -> Result<()> {
         let (w, h) = with_app(|a| {
             a.dpi = dpi;
             a.make_fonts();
-            a.height = a.measure();
-            (a.width_px(), a.height)
+            a.win_size = a.size();
+            a.win_size
         })
         .unwrap();
 

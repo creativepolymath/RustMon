@@ -18,9 +18,12 @@ and re-run the generator: `powershell -NoProfile -File assets\make_icon.ps1`.
 ## Using it
 
 - **Drag** anywhere to move; it snaps to screen edges. Position is remembered.
-- **Right-click** for the menu: Sensors, Always on top, Transparent background, Opacity, Width,
+- **Right-click** for the menu: Sensors, Always on top, Transparent background, Opacity, Width, Layout,
   Lock position, Show in taskbar, Fahrenheit, Edit config, Exit.
 - **Ctrl + mouse wheel** changes opacity.
+- **Layout** switches between *Vertical* (one stacked column, GKrellM style) and *Horizontal*
+  (a wide strip: CPU, GPU, NPU, NET, MEM + temperatures and fans side by side, with host,
+  uptime, source and clock on one top line). In horizontal mode *Width* sets each column's width.
 - *Transparent background* makes the panel background see-through (only charts and text remain);
   clicks on the see-through parts pass to the window underneath.
 - **Sensors menu** lists every temperature and fan sensor found, with live values. Tick or untick
