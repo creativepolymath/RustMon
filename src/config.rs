@@ -1,0 +1,130 @@
+//! Tiny key=value config stored at %APPDATA%\RustMon\rustmon.ini
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Window position (i32::MIN = not set yet -> top-right of primary monitor)
+    pub x: i32,
+    pub y: i32,
+    /// Window width in 96-DPI pixels
+    pub width: i32,
+    /// Whole-window opacity, percent (10..=100)
+    pub opacity: u32,
+    pub topmost: bool,
+    /// Make the window background fully see-through (only charts/text remain)
+    pub transparent_bg: bool,
+    pub show_in_taskbar: bool,
+    pub locked: bool,
+    pub fahrenheit: bool,
+    pub interval_ms: u32,
+    /// Comma-separated, case-insensitive substrings. If non-empty, only matching sensors are shown.
+    pub sensor_include: Vec<String>,
+    /// Comma-separated, case-insensitive substrings. Matching sensors are hidden.
+    pub sensor_exclude: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: 180,
+            opacity: 90,
+            topmost: true,
+            transparent_bg: false,
+            show_in_taskbar: false,
+            locked: false,
+            fahrenheit: false,
+            interval_ms: 1000,
+            sensor_include: Vec::new(),
+            sensor_exclude: Vec::new(),
+        }
+    }
+}
+
+pub fn path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("RustMon").join("rustmon.ini")
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let mut c = Config::default();
+        let Ok(text) = std::fs::read_to_string(path()) else {
+            return c;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            match k.as_str() {
+                "x" => c.x = v.parse().unwrap_or(c.x),
+                "y" => c.y = v.parse().unwrap_or(c.y),
+                "width" => c.width = v.parse::<i32>().unwrap_or(c.width).clamp(120, 400),
+                "opacity" => c.opacity = v.parse::<u32>().unwrap_or(c.opacity).clamp(10, 100),
+                "topmost" => c.topmost = parse_bool(v).unwrap_or(c.topmost),
+                "transparent_bg" => c.transparent_bg = parse_bool(v).unwrap_or(c.transparent_bg),
+                "show_in_taskbar" => c.show_in_taskbar = parse_bool(v).unwrap_or(c.show_in_taskbar),
+                "locked" => c.locked = parse_bool(v).unwrap_or(c.locked),
+                "fahrenheit" => c.fahrenheit = parse_bool(v).unwrap_or(c.fahrenheit),
+                "interval_ms" => {
+                    c.interval_ms = v.parse::<u32>().unwrap_or(c.interval_ms).clamp(250, 10_000)
+                }
+                "sensor_include" => c.sensor_include = parse_list(v),
+                "sensor_exclude" => c.sensor_exclude = parse_list(v),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn save(&self) {
+        let p = path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let pos = |v: i32| if v == i32::MIN { String::new() } else { v.to_string() };
+        let text = format!(
+            "# RustMon settings. Most of these can be changed from the right-click menu.\n\
+             # sensor_include / sensor_exclude take comma-separated, case-insensitive\n\
+             # substrings matched against sensor labels; restart RustMon after editing them.\n\
+             x = {}\ny = {}\nwidth = {}\nopacity = {}\ntopmost = {}\ntransparent_bg = {}\n\
+             show_in_taskbar = {}\nlocked = {}\nfahrenheit = {}\ninterval_ms = {}\n\
+             sensor_include = {}\nsensor_exclude = {}\n",
+            pos(self.x),
+            pos(self.y),
+            self.width,
+            self.opacity,
+            self.topmost,
+            self.transparent_bg,
+            self.show_in_taskbar,
+            self.locked,
+            self.fahrenheit,
+            self.interval_ms,
+            self.sensor_include.join(", "),
+            self.sensor_exclude.join(", "),
+        );
+        let _ = std::fs::write(p, text);
+    }
+}

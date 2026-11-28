@@ -1,0 +1,632 @@
+//! Sensor collection. Runs on a background thread and hands snapshots to the UI.
+//!
+//! Sources (no admin rights needed for any of them):
+//!  * PDH performance counters: CPU (total + per core), GPU engine utilisation,
+//!    ACPI thermal zones.
+//!  * GlobalMemoryStatusEx: RAM.
+//!  * HWiNFO shared memory, if HWiNFO is running with "Shared Memory Support" on.
+//!  * LibreHardwareMonitor / OpenHardwareMonitor WMI, if one of them is running.
+//!  * NVML (nvml.dll), if an NVIDIA driver is installed.
+//!
+//! Windows has no public API for fan speeds or CPU package temperatures, so those
+//! come from HWiNFO or LibreHardwareMonitor (which ship the required kernel driver).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut, read_unaligned};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{s, w, BSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Wmi::*;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const WM_SENSORS: u32 = WM_APP + 1;
+
+#[derive(Clone, Debug)]
+pub struct Reading {
+    pub label: String,
+    pub value: f32,
+    /// "C" for temperatures, "rpm" or "%" for fans
+    pub unit: &'static str,
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub cpu: f32,
+    pub cores: Vec<f32>,
+    pub gpu: Option<f32>,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub temps: Vec<Reading>,
+    pub fans: Vec<Reading>,
+    pub source: &'static str,
+}
+
+pub struct Filters {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl Filters {
+    pub fn new(include: &[String], exclude: &[String]) -> Self {
+        Self { include: include.to_vec(), exclude: exclude.to_vec() }
+    }
+    fn allows(&self, label: &str) -> bool {
+        let l = label.to_lowercase();
+        (self.include.is_empty() || self.include.iter().any(|s| l.contains(s.as_str())))
+            && !self.exclude.iter().any(|s| l.contains(s.as_str()))
+    }
+}
+
+pub fn run(shared: Arc<Mutex<Option<Snapshot>>>, hwnd: isize, interval_ms: u32, filters: Filters) {
+    let mut sampler = Sampler::new(filters);
+    let interval = Duration::from_millis(interval_ms as u64);
+    // Rate counters need two samples spaced apart before they mean anything.
+    std::thread::sleep(Duration::from_millis(400));
+    loop {
+        let t0 = Instant::now();
+        let snap = sampler.sample();
+        *shared.lock().unwrap() = Some(snap);
+        let posted = unsafe {
+            PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_SENSORS, WPARAM(0), LPARAM(0))
+        };
+        if posted.is_err() {
+            break; // window is gone
+        }
+        std::thread::sleep(interval.saturating_sub(t0.elapsed()));
+    }
+}
+
+struct Sampler {
+    pdh: Option<Pdh>,
+    wmi: Wmi,
+    nvml: Option<Nvml>,
+    filters: Filters,
+}
+
+impl Sampler {
+    fn new(filters: Filters) -> Self {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), filters }
+    }
+
+    fn sample(&mut self) -> Snapshot {
+        let mut s = Snapshot::default();
+
+        let mut acpi = Vec::new();
+        if let Some(p) = self.pdh.as_mut() {
+            p.collect();
+            s.cpu = p.cpu_total();
+            s.cores = p.cores();
+            s.gpu = p.gpu();
+            acpi = p.thermal_zones();
+        }
+
+        unsafe {
+            let mut m = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut m).is_ok() {
+                s.mem_total = m.ullTotalPhys;
+                s.mem_used = m.ullTotalPhys - m.ullAvailPhys;
+            }
+        }
+
+        // Rich sources first; fall back to what Windows exposes on its own.
+        if let Some((t, f)) = read_hwinfo() {
+            s.temps = t;
+            s.fans = f;
+            s.source = "HWiNFO";
+        } else if let Some((t, f)) = self.wmi.read() {
+            s.temps = t;
+            s.fans = f;
+            s.source = self.wmi.name;
+        } else {
+            s.temps = acpi;
+            if let Some(n) = self.nvml.as_ref() {
+                let (t, f) = n.read();
+                s.temps.extend(t);
+                s.fans.extend(f);
+            }
+            s.source = if self.nvml.is_some() { "ACPI+NVML" } else { "ACPI" };
+        }
+
+        s.temps.retain(|r| self.filters.allows(&r.label));
+        s.fans.retain(|r| self.filters.allows(&r.label));
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDH (declared by hand; the signatures are tiny and stable)
+
+#[repr(C)]
+struct PdhFmtValue {
+    cstatus: u32,
+    value: f64, // union; we always ask for PDH_FMT_DOUBLE
+}
+
+#[repr(C)]
+struct PdhFmtItem {
+    name: *const u16,
+    value: PdhFmtValue,
+}
+
+#[link(name = "pdh")]
+extern "system" {
+    fn PdhOpenQueryW(src: *const u16, user: usize, query: *mut isize) -> u32;
+    fn PdhAddEnglishCounterW(query: isize, path: *const u16, user: usize, counter: *mut isize) -> u32;
+    fn PdhCollectQueryData(query: isize) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        counter: isize,
+        fmt: u32,
+        size: *mut u32,
+        count: *mut u32,
+        items: *mut PdhFmtItem,
+    ) -> u32;
+    fn PdhCloseQuery(query: isize) -> u32;
+}
+
+const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+struct Pdh {
+    query: isize,
+    cpu_total: Option<isize>,
+    cores: Option<isize>,
+    gpu: Option<isize>,
+    thermal: Option<(isize, bool)>, // (counter, high precision = tenths of Kelvin)
+    buf: Vec<u64>,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn from_wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+impl Pdh {
+    fn new() -> Option<Self> {
+        let mut q = 0isize;
+        if unsafe { PdhOpenQueryW(null(), 0, &mut q) } != 0 {
+            return None;
+        }
+        let mut p = Pdh { query: q, cpu_total: None, cores: None, gpu: None, thermal: None, buf: Vec::new() };
+        // "% Processor Utility" matches Task Manager; older systems only have "% Processor Time".
+        p.cpu_total = p
+            .add("\\Processor Information(_Total)\\% Processor Utility")
+            .or_else(|| p.add("\\Processor(_Total)\\% Processor Time"));
+        p.cores = p.add("\\Processor(*)\\% Processor Time");
+        p.gpu = p.add("\\GPU Engine(*)\\Utilization Percentage");
+        p.thermal = p
+            .add("\\Thermal Zone Information(*)\\High Precision Temperature")
+            .map(|c| (c, true))
+            .or_else(|| p.add("\\Thermal Zone Information(*)\\Temperature").map(|c| (c, false)));
+        p.collect();
+        Some(p)
+    }
+
+    fn add(&self, path: &str) -> Option<isize> {
+        let mut c = 0isize;
+        let w = wide(path);
+        (unsafe { PdhAddEnglishCounterW(self.query, w.as_ptr(), 0, &mut c) } == 0).then_some(c)
+    }
+
+    fn collect(&self) {
+        unsafe { PdhCollectQueryData(self.query) };
+    }
+
+    fn array(&mut self, counter: isize, fmt: u32) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let mut size = (self.buf.len() * 8) as u32;
+            let mut count = 0u32;
+            let ptr = if self.buf.is_empty() { null_mut() } else { self.buf.as_mut_ptr() as *mut PdhFmtItem };
+            let r = unsafe { PdhGetFormattedCounterArrayW(counter, fmt | PDH_FMT_DOUBLE, &mut size, &mut count, ptr) };
+            if r == PDH_MORE_DATA {
+                self.buf = vec![0u64; (size as usize).div_ceil(8) + 64];
+                continue;
+            }
+            if r != 0 {
+                return out;
+            }
+            let items = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+            for it in items {
+                // PDH_CSTATUS_VALID_DATA = 0, PDH_CSTATUS_NEW_DATA = 1
+                if it.value.cstatus <= 1 {
+                    out.push((unsafe { from_wide(it.name) }, it.value.value));
+                }
+            }
+            return out;
+        }
+        out
+    }
+
+    fn cpu_total(&mut self) -> f32 {
+        match self.cpu_total {
+            Some(c) => self.array(c, 0).first().map(|x| x.1 as f32).unwrap_or(0.0),
+            None => 0.0,
+        }
+    }
+
+    fn cores(&mut self) -> Vec<f32> {
+        let Some(c) = self.cores else { return Vec::new() };
+        let mut v: Vec<(u32, f32)> = self
+            .array(c, 0)
+            .into_iter()
+            .filter_map(|(n, x)| n.parse::<u32>().ok().map(|i| (i, x as f32)))
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Task-Manager style: per (adapter, engine) sum over processes, then take the busiest engine.
+    fn gpu(&mut self) -> Option<f32> {
+        let c = self.gpu?;
+        let mut per_engine: HashMap<String, f64> = HashMap::new();
+        for (name, v) in self.array(c, PDH_FMT_NOCAP100) {
+            // pid_1234_luid_0x00000000_0x0000D1F2_phys_0_eng_3_engtype_3D
+            let Some(start) = name.find("luid_") else { continue };
+            let end = name.find("_engtype").unwrap_or(name.len());
+            *per_engine.entry(name[start..end].to_string()).or_default() += v;
+        }
+        let max = per_engine.values().cloned().fold(0.0f64, f64::max);
+        Some(max.clamp(0.0, 100.0) as f32)
+    }
+
+    fn thermal_zones(&mut self) -> Vec<Reading> {
+        let Some((c, hp)) = self.thermal else { return Vec::new() };
+        let mut v: Vec<Reading> = self
+            .array(c, 0)
+            .into_iter()
+            .filter_map(|(name, k)| {
+                let kelvin = if hp { k / 10.0 } else { k };
+                let c = (kelvin - 273.15) as f32;
+                // \_TZ.TZ00 -> TZ00
+                let label = name.rsplit(['.', '\\']).next().unwrap_or(&name).to_uppercase();
+                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c, unit: "C" })
+            })
+            .collect();
+        v.sort_by(|a, b| a.label.cmp(&b.label));
+        v
+    }
+}
+
+impl Drop for Pdh {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HWiNFO shared memory (HWiNFO_SENSORS_SHARED_MEM2, #pragma pack(1))
+
+fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")).ok()?;
+        let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+        let result = if view.Value.is_null() { None } else { parse_hwinfo(view.Value as *const u8) };
+        if !view.Value.is_null() {
+            let _ = UnmapViewOfFile(view);
+        }
+        let _ = CloseHandle(h);
+        result
+    }
+}
+
+unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    let u32_at = |off: usize| read_unaligned(base.add(off) as *const u32);
+    let sig = u32_at(0);
+    if sig != 0x4857_6953 && sig != 0x5369_5748 {
+        return None; // not "HWiS" (HWiNFO writes "DEAD" when it stops)
+    }
+    let off_reading = u32_at(32) as usize;
+    let size_reading = u32_at(36) as usize;
+    let num_reading = u32_at(40) as usize;
+    if size_reading < 316 || num_reading > 20_000 {
+        return None;
+    }
+    let cstr = |p: *const u8, max: usize| {
+        let bytes = std::slice::from_raw_parts(p, max);
+        let n = bytes.iter().position(|&b| b == 0).unwrap_or(max);
+        String::from_utf8_lossy(&bytes[..n]).into_owned()
+    };
+    let (mut temps, mut fans) = (Vec::new(), Vec::new());
+    for i in 0..num_reading {
+        let r = base.add(off_reading + i * size_reading);
+        let kind = read_unaligned(r as *const u32);
+        let label = cstr(r.add(140), 128); // user label
+        let unit = std::slice::from_raw_parts(r.add(268), 16);
+        let value = read_unaligned(r.add(284) as *const f64) as f32;
+        match kind {
+            1 => {
+                let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
+                let c = if f { (value - 32.0) / 1.8 } else { value };
+                temps.push(Reading { label, value: c, unit: "C" });
+            }
+            3 => fans.push(Reading { label, value, unit: "rpm" }),
+            _ => {}
+        }
+    }
+    Some((temps, fans))
+}
+
+// ---------------------------------------------------------------------------
+// LibreHardwareMonitor / OpenHardwareMonitor WMI
+
+#[derive(Default)]
+struct Wmi {
+    svc: Option<IWbemServices>,
+    name: &'static str,
+    last_try: Option<Instant>,
+    hw_names: HashMap<String, String>,
+}
+
+const WMI_NAMESPACES: [(&str, &str); 2] = [
+    ("ROOT\\LibreHardwareMonitor", "LibreHardwareMonitor"),
+    ("ROOT\\OpenHardwareMonitor", "OpenHardwareMonitor"),
+];
+
+impl Wmi {
+    fn read(&mut self) -> Option<(Vec<Reading>, Vec<Reading>)> {
+        if self.svc.is_none() {
+            if self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                return None;
+            }
+            self.last_try = Some(Instant::now());
+            self.connect();
+        }
+        let svc = self.svc.clone()?;
+        match self.query(&svc) {
+            Some(x) => Some(x),
+            None => {
+                self.svc = None; // monitor app closed; retry later
+                None
+            }
+        }
+    }
+
+    fn connect(&mut self) {
+        unsafe {
+            let _ = CoInitializeSecurity(
+                None,
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+                None,
+            );
+            let Ok(loc) = CoCreateInstance::<_, IWbemLocator>(&WbemLocator, None, CLSCTX_INPROC_SERVER) else {
+                return;
+            };
+            for (ns, name) in WMI_NAMESPACES {
+                if let Ok(svc) =
+                    loc.ConnectServer(&BSTR::from(ns), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None)
+                {
+                    self.hw_names = wmi_rows(&svc, "SELECT Identifier, Name FROM Hardware", &["Identifier", "Name"])
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string())))
+                        .collect();
+                    self.svc = Some(svc);
+                    self.name = name;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn query(&self, svc: &IWbemServices) -> Option<(Vec<Reading>, Vec<Reading>)> {
+        let rows = wmi_rows(
+            svc,
+            "SELECT Name, SensorType, Value, Parent FROM Sensor WHERE SensorType='Temperature' OR SensorType='Fan'",
+            &["Name", "SensorType", "Value", "Parent"],
+        )?;
+        let mut items: Vec<(String, String, f32, bool)> = rows
+            .into_iter()
+            .filter_map(|r| {
+                Some((
+                    r[0].as_str()?.to_string(),
+                    r[3].as_str().unwrap_or("").to_string(),
+                    r[2].as_num()? as f32,
+                    r[1].as_str()? == "Fan",
+                ))
+            })
+            .collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        // Names like "Temperature" repeat across devices; prefix those with the device name.
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for it in &items {
+            *counts.entry(it.0.as_str()).or_default() += 1;
+        }
+        let (mut temps, mut fans) = (Vec::new(), Vec::new());
+        for (name, parent, value, is_fan) in &items {
+            let label = if counts[name.as_str()] > 1 {
+                match self.hw_names.get(parent) {
+                    Some(hw) => format!("{} {}", short_hw(hw), name),
+                    None => name.clone(),
+                }
+            } else {
+                name.clone()
+            };
+            if *is_fan {
+                fans.push(Reading { label, value: *value, unit: "rpm" });
+            } else {
+                temps.push(Reading { label, value: *value, unit: "C" });
+            }
+        }
+        Some((temps, fans))
+    }
+}
+
+fn short_hw(s: &str) -> String {
+    s.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+}
+
+enum WVal {
+    Str(String),
+    Num(f64),
+    None,
+}
+
+impl WVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            WVal::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_num(&self) -> Option<f64> {
+        match self {
+            WVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+fn wmi_rows(svc: &IWbemServices, wql: &str, cols: &[&str]) -> Option<Vec<Vec<WVal>>> {
+    unsafe {
+        let en = svc
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(wql),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+        let col_w: Vec<Vec<u16>> = cols.iter().map(|c| wide(c)).collect();
+        let mut out = Vec::new();
+        loop {
+            let mut objs = [None];
+            let mut n = 0u32;
+            let hr = en.Next(WBEM_INFINITE, &mut objs, &mut n);
+            if hr.is_err() {
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            let Some(obj) = objs[0].take() else { break };
+            let row = col_w
+                .iter()
+                .map(|c| {
+                    let mut v = VARIANT::default();
+                    if obj.Get(PCWSTR(c.as_ptr()), 0, &mut v, None, None).is_err() {
+                        return WVal::None;
+                    }
+                    if let Ok(b) = BSTR::try_from(&v) {
+                        WVal::Str(b.to_string())
+                    } else if let Ok(f) = f64::try_from(&v) {
+                        WVal::Num(f)
+                    } else {
+                        WVal::None
+                    }
+                })
+                .collect();
+            out.push(row);
+        }
+        Some(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NVML (NVIDIA GPUs), loaded dynamically so nothing breaks without it
+
+type NvmlDevice = *mut c_void;
+type FnInit = unsafe extern "C" fn() -> i32;
+type FnCount = unsafe extern "C" fn(*mut u32) -> i32;
+type FnHandle = unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32;
+type FnName = unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> i32;
+type FnTemp = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
+type FnFan = unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32;
+
+struct Nvml {
+    get_temp: FnTemp,
+    get_fan: FnFan,
+    devices: Vec<(String, NvmlDevice)>,
+    _lib: HMODULE,
+}
+
+// NVML handles are process-global and thread-safe.
+unsafe impl Send for Nvml {}
+
+impl Nvml {
+    fn load() -> Option<Self> {
+        unsafe {
+            let lib = LoadLibraryW(w!("nvml.dll"))
+                .or_else(|_| LoadLibraryW(w!("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll")))
+                .ok()?;
+            macro_rules! sym {
+                ($name:expr, $t:ty) => {
+                    std::mem::transmute::<_, $t>(GetProcAddress(lib, $name)?)
+                };
+            }
+            let init: FnInit = sym!(s!("nvmlInit_v2"), FnInit);
+            let count: FnCount = sym!(s!("nvmlDeviceGetCount_v2"), FnCount);
+            let handle: FnHandle = sym!(s!("nvmlDeviceGetHandleByIndex_v2"), FnHandle);
+            let name: FnName = sym!(s!("nvmlDeviceGetName"), FnName);
+            let get_temp: FnTemp = sym!(s!("nvmlDeviceGetTemperature"), FnTemp);
+            let get_fan: FnFan = sym!(s!("nvmlDeviceGetFanSpeed"), FnFan);
+            if init() != 0 {
+                return None;
+            }
+            let mut n = 0u32;
+            if count(&mut n) != 0 || n == 0 {
+                return None;
+            }
+            let mut devices = Vec::new();
+            for i in 0..n {
+                let mut d: NvmlDevice = null_mut();
+                if handle(i, &mut d) != 0 {
+                    continue;
+                }
+                let mut buf = [0u8; 96];
+                let label = if name(d, buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    String::from_utf8_lossy(&buf[..end]).replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
+                } else {
+                    format!("GPU {i}")
+                };
+                devices.push((label, d));
+            }
+            Some(Self { get_temp, get_fan, devices, _lib: lib })
+        }
+    }
+
+    fn read(&self) -> (Vec<Reading>, Vec<Reading>) {
+        let (mut t, mut f) = (Vec::new(), Vec::new());
+        for (name, d) in &self.devices {
+            let mut v = 0u32;
+            if unsafe { (self.get_temp)(*d, 0, &mut v) } == 0 {
+                t.push(Reading { label: name.clone(), value: v as f32, unit: "C" });
+            }
+            if unsafe { (self.get_fan)(*d, &mut v) } == 0 {
+                f.push(Reading { label: name.clone(), value: v as f32, unit: "%" });
+            }
+        }
+        (t, f)
+    }
+}
