@@ -3,7 +3,7 @@
 A tiny GKrellM-style system monitor for Windows, written in Rust with plain Win32 + GDI
 (no web view, no GPU context). ~350 KB exe, ~10 MB private memory, near-zero CPU.
 
-Shows: host + clock, CPU chart + per-core bars, GPU chart, network traffic chart, memory, temperatures, fans, uptime.
+Shows: host + clock, CPU chart + per-core bars, GPU chart, NPU chart (when the PC has one), network traffic chart, memory, temperatures, fans, uptime.
 
 ## Build / run
 
@@ -37,7 +37,8 @@ height of the CPU/GPU/network charts (default 90). Restart after editing these.
 | Data | Source | Notes |
 |---|---|---|
 | CPU total / per core | PDH performance counters | Matches Task Manager |
-| GPU usage | PDH `GPU Engine` counters | Any vendor (AMD / Intel / NVIDIA) |
+| GPU usage | PDH `GPU Engine` counters + DXCore | Any vendor (AMD / Intel / NVIDIA). Busiest hardware graphics adapter; NPUs and the software renderer are excluded |
+| NPU usage | PDH `GPU Engine` counters + DXCore + Device Manager | Same number Task Manager shows. AMD (no DXCore entry: compute-only adapter), Intel / Qualcomm (DXCore ML-only adapter). Chart hidden on PCs without an NPU |
 | Memory | `GlobalMemoryStatusEx` | |
 | Temperatures | HWiNFO → LibreHardwareMonitor → ACPI thermal zones (+ NVML) | First available wins |
 | Fans | HWiNFO → LibreHardwareMonitor → NVML (GPU fan %) | Motherboard, CPU and GPU fans |

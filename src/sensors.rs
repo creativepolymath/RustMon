@@ -12,15 +12,19 @@
 //! Windows has no public API for CPU package temperatures, so those come from
 //! HWiNFO or LibreHardwareMonitor (which ship the required kernel driver).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, read_unaligned};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, BSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, WPARAM};
+use windows::core::{s, w, BSTR, GUID, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LUID, WPARAM};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, DIGCF_PRESENT, SP_DEVINFO_DATA,
+};
+use windows::Win32::Graphics::DXCore::*;
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Com::*;
@@ -46,6 +50,8 @@ pub struct Snapshot {
     pub cpu: f32,
     pub cores: Vec<f32>,
     pub gpu: Option<f32>,
+    /// NPU utilisation, None when the machine has no NPU
+    pub npu: Option<f32>,
     pub mem_used: u64,
     pub mem_total: u64,
     /// Bytes per second, summed over physical adapters
@@ -90,6 +96,8 @@ struct Sampler {
     wmi: Wmi,
     nvml: Option<Nvml>,
     net: Net,
+    adapters: Adapters,
+    npu_seen: bool,
 }
 
 impl Sampler {
@@ -99,12 +107,13 @@ impl Sampler {
         }
         let mut net = Net::default();
         net.rates(); // prime the byte counters
-        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net }
+        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net, adapters: Adapters::discover(), npu_seen: false }
     }
 
     /// Drop cached connections so the next sample probes every source from scratch.
     fn rescan(&mut self) {
         self.wmi = Wmi::default();
+        self.adapters = Adapters::discover();
         if self.nvml.is_none() {
             self.nvml = Nvml::load();
         }
@@ -118,7 +127,13 @@ impl Sampler {
             p.collect();
             s.cpu = p.cpu_total();
             s.cores = p.cores();
-            s.gpu = p.gpu();
+            (s.gpu, s.npu) = p.accelerators(&self.adapters);
+            // Keep the NPU chart once seen so the window does not jump in height.
+            if s.npu.is_some() {
+                self.npu_seen = true;
+            } else if self.npu_seen {
+                s.npu = Some(0.0);
+            }
             acpi = p.thermal_zones();
         }
 
@@ -289,18 +304,49 @@ impl Pdh {
         v.into_iter().map(|x| x.1).collect()
     }
 
-    /// Task-Manager style: per (adapter, engine) sum over processes, then take the busiest engine.
-    fn gpu(&mut self) -> Option<f32> {
-        let c = self.gpu?;
-        let mut per_engine: HashMap<String, f64> = HashMap::new();
+    /// GPU and NPU utilisation from the "GPU Engine" counters, which cover every WDDM/MCDM
+    /// adapter (NPUs included). Task-Manager style: per engine, sum over processes; per adapter,
+    /// take the busiest engine. Returns (busiest GPU, busiest NPU or None if there is no NPU).
+    fn accelerators(&mut self, ad: &Adapters) -> (Option<f32>, Option<f32>) {
+        let Some(c) = self.gpu else { return (None, None) };
+        let mut per_engine: HashMap<(String, String), f64> = HashMap::new();
+        let mut only_compute: HashMap<String, bool> = HashMap::new();
         for (name, v) in self.array(c, PDH_FMT_NOCAP100) {
             // pid_1234_luid_0x00000000_0x0000D1F2_phys_0_eng_3_engtype_3D
-            let Some(start) = name.find("luid_") else { continue };
-            let end = name.find("_engtype").unwrap_or(name.len());
-            *per_engine.entry(name[start..end].to_string()).or_default() += v;
+            let name = name.to_lowercase();
+            let (Some(l), Some(p), Some(e)) = (name.find("luid_"), name.find("_phys"), name.find("_engtype_")) else {
+                continue;
+            };
+            let luid = name[l + 5..p].to_string();
+            let engtype = &name[e + 9..];
+            *only_compute.entry(luid.clone()).or_insert(true) &= engtype.starts_with("compute");
+            *per_engine.entry((luid, name[p..e].to_string())).or_default() += v;
         }
-        let max = per_engine.values().cloned().fold(0.0f64, f64::max);
-        Some(max.clamp(0.0, 100.0) as f32)
+        let mut per_adapter: HashMap<&str, f64> = HashMap::new();
+        for ((luid, _), v) in &per_engine {
+            let e = per_adapter.entry(luid.as_str()).or_default();
+            *e = e.max(*v);
+        }
+        let (mut gpu, mut npu) = (0.0f64, None::<f64>);
+        for (luid, v) in &per_adapter {
+            if ad.software.contains(*luid) {
+                continue; // Microsoft Basic Render Driver: CPU work, not GPU
+            }
+            let is_gpu = ad.gpus.contains(*luid);
+            // AMD's NPU isn't visible to DXCore at all; Intel/Qualcomm NPUs show up as ML-only.
+            let is_npu = !is_gpu && (ad.ml_only.contains(*luid) || only_compute.get(*luid).copied().unwrap_or(false));
+            if is_npu {
+                npu = Some(npu.unwrap_or(0.0).max(*v));
+            } else {
+                gpu = gpu.max(*v);
+            }
+        }
+        // An idle NPU that no process has opened has no counter instances at all.
+        if npu.is_none() && ad.npu_device {
+            npu = Some(0.0);
+        }
+        let pct = |v: f64| v.clamp(0.0, 100.0) as f32;
+        (Some(pct(gpu)), npu.map(pct))
     }
 
     fn thermal_zones(&mut self) -> Vec<Reading> {
@@ -696,5 +742,83 @@ impl Net {
             FreeMibTable(table as *const c_void);
             Some((rx, tx))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter classification for the GPU Engine counters (keys formatted like the counter
+// instances: "0x00000000_0x00014d87").
+
+/// DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML (dxcore_interface.h); not in the windows crate yet.
+const DXCORE_ATTR_GENERIC_ML: GUID = GUID::from_u128(0xb71b0d41_1088_422f_a27c_0250b7d3a988);
+/// GUID_DEVCLASS_COMPUTEACCELERATOR: the Device Manager class NPUs are installed under.
+const DEVCLASS_COMPUTE_ACCELERATOR: GUID = GUID::from_u128(0xf01a9d53_3ff6_48d2_9f97_c8a7004be10c);
+
+#[derive(Default, Debug)]
+struct Adapters {
+    /// Hardware graphics adapters
+    gpus: HashSet<String>,
+    /// Software renderers (Microsoft Basic Render Driver)
+    software: HashSet<String>,
+    /// ML-capable adapters without graphics (Intel / Qualcomm NPUs)
+    ml_only: HashSet<String>,
+    /// A device of class "Compute Accelerator" is present
+    npu_device: bool,
+}
+
+impl Adapters {
+    fn discover() -> Self {
+        let mut ad = Adapters { npu_device: compute_accelerator_present(), ..Default::default() };
+        unsafe {
+            let Ok(factory) = DXCoreCreateAdapterFactory::<IDXCoreAdapterFactory>() else { return ad };
+            for attr in [DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, DXCORE_ADAPTER_ATTRIBUTE_D3D11_GRAPHICS, DXCORE_ATTR_GENERIC_ML] {
+                let Ok(list) = factory.CreateAdapterList::<IDXCoreAdapterList>(&[attr]) else { continue };
+                for i in 0..list.GetAdapterCount() {
+                    let Ok(a) = list.GetAdapter::<IDXCoreAdapter>(i) else { continue };
+                    let mut luid = LUID::default();
+                    if a.GetProperty(InstanceLuid, std::mem::size_of::<LUID>(), &mut luid as *mut LUID as *mut c_void).is_err() {
+                        continue;
+                    }
+                    let key = format!("0x{:08x}_0x{:08x}", luid.HighPart as u32, luid.LowPart);
+                    let mut hw = 1u8;
+                    let _ = a.GetProperty(IsHardware, 1, &mut hw as *mut u8 as *mut c_void);
+                    let graphics = a.IsAttributeSupported(&DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS)
+                        || a.IsAttributeSupported(&DXCORE_ADAPTER_ATTRIBUTE_D3D11_GRAPHICS);
+                    if hw == 0 {
+                        ad.software.insert(key);
+                    } else if graphics {
+                        ad.gpus.insert(key);
+                    } else {
+                        ad.ml_only.insert(key);
+                    }
+                }
+            }
+        }
+        if !ad.ml_only.is_empty() {
+            ad.npu_device = true;
+        }
+        ad
+    }
+}
+
+fn compute_accelerator_present() -> bool {
+    unsafe {
+        let Ok(set) = SetupDiGetClassDevsW(Some(&DEVCLASS_COMPUTE_ACCELERATOR), PCWSTR::null(), None, DIGCF_PRESENT)
+        else {
+            return false;
+        };
+        let mut info = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+        let found = SetupDiEnumDeviceInfo(set, 0, &mut info).is_ok();
+        let _ = SetupDiDestroyDeviceInfoList(set);
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn classifies_adapters() {
+        // Informational: shows how this machine's adapters are classified.
+        println!("{:#?}", super::Adapters::discover());
     }
 }

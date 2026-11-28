@@ -66,6 +66,8 @@ struct Theme {
     cpu_fill: COLORREF,
     gpu: COLORREF,
     gpu_fill: COLORREF,
+    npu: COLORREF,
+    npu_fill: COLORREF,
     mem_fill: COLORREF,
     rx: COLORREF,
     rx_fill: COLORREF,
@@ -85,6 +87,8 @@ impl Theme {
             cpu_fill: rgb(28, 105, 58),
             gpu: rgb(95, 180, 255),
             gpu_fill: rgb(32, 80, 135),
+            npu: rgb(185, 140, 255),
+            npu_fill: rgb(72, 50, 125),
             mem_fill: rgb(150, 110, 35),
             rx: rgb(255, 150, 70),
             rx_fill: rgb(115, 62, 28),
@@ -110,6 +114,7 @@ struct App {
     snap: Snapshot,
     cpu_hist: VecDeque<f32>,
     gpu_hist: VecDeque<f32>,
+    npu_hist: VecDeque<f32>,
     rx_hist: VecDeque<f32>,
     tx_hist: VecDeque<f32>,
     host: String,
@@ -178,6 +183,9 @@ impl App {
         let mut y = PAD + HEADER_H + GAP;
         y += ch + if s.cores.is_empty() { 0 } else { 3 + CORE_H } + GAP; // CPU
         y += if s.gpu.is_some() { ch } else { ROW_H } + GAP; // GPU
+        if s.npu.is_some() {
+            y += ch + GAP; // NPU
+        }
         y += ch + GAP; // network
         y += BAR_H + GAP; // memory
         y += TITLE_H + ROW_H * self.visible_temps().len().max(1) as i32 + GAP;
@@ -209,6 +217,7 @@ impl App {
         for (hist, v) in [
             (&mut self.cpu_hist, s.cpu),
             (&mut self.gpu_hist, s.gpu.unwrap_or(0.0)),
+            (&mut self.npu_hist, s.npu.unwrap_or(0.0)),
             (&mut self.rx_hist, s.net_rx),
             (&mut self.tx_hist, s.net_tx),
         ] {
@@ -305,6 +314,16 @@ impl App {
             y += rh;
         }
         y += self.px(GAP);
+
+        // NPU (only on machines that have one)
+        if let Some(n) = s.npu {
+            let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
+            self.chart_base(hdc, r, &t);
+            self.series(hdc, r, &self.npu_hist, 100.0, t.npu, Some(t.npu_fill));
+            frame(hdc, r, t.frame);
+            self.chart_labels(hdc, r, 0, "NPU", &format!("{:.0}%", n), t.text);
+            y += ch + self.px(GAP);
+        }
 
         // Network: download filled, upload as a line, auto-scaled to the visible peak.
         let r = RECT { left: x0, top: y, right: x1, bottom: y + ch };
@@ -854,6 +873,7 @@ fn main() -> Result<()> {
                 snap: Snapshot::default(),
                 cpu_hist: VecDeque::with_capacity(HISTORY),
                 gpu_hist: VecDeque::with_capacity(HISTORY),
+                npu_hist: VecDeque::with_capacity(HISTORY),
                 rx_hist: VecDeque::with_capacity(HISTORY),
                 tx_hist: VecDeque::with_capacity(HISTORY),
                 host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "RustMon".into()),
