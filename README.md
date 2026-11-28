@@ -1,0 +1,49 @@
+# RustMon
+
+A tiny GKrellM-style system monitor for Windows, written in Rust with plain Win32 + GDI
+(no web view, no GPU context). ~350 KB exe, ~10 MB private memory, near-zero CPU.
+
+Shows: host + clock, CPU chart + per-core bars, GPU chart, network traffic chart, memory, temperatures, uptime.
+
+## Build / run
+
+```powershell
+cargo build --release
+.\target\release\rustmon.exe
+```
+
+The app icon is `assets/rustmon.ico`, embedded at build time by `build.rs`. To tweak it, edit
+and re-run the generator: `powershell -NoProfile -File assets\make_icon.ps1`.
+
+## Using it
+
+- **Drag** anywhere to move; it snaps to screen edges. Position is remembered.
+- **Right-click** for the menu: Always on top, Transparent background, Opacity, Width,
+  Lock position, Show in taskbar, Fahrenheit, Edit config, Exit.
+- **Ctrl + mouse wheel** changes opacity.
+- *Transparent background* makes the panel background see-through (only charts and text remain);
+  clicks on the see-through parts pass to the window underneath.
+
+Settings live in `%APPDATA%\RustMon\rustmon.ini`. `sensor_include` / `sensor_exclude` take
+comma-separated substrings to filter the temperature list, and `chart_height` sets the
+height of the CPU/GPU/network charts (default 90). Restart after editing these.
+
+## Where the numbers come from
+
+| Data | Source | Notes |
+|---|---|---|
+| CPU total / per core | PDH performance counters | Matches Task Manager |
+| GPU usage | PDH `GPU Engine` counters | Any vendor (AMD / Intel / NVIDIA) |
+| Memory | `GlobalMemoryStatusEx` | |
+| Temperatures | HWiNFO → LibreHardwareMonitor → ACPI thermal zones (+ NVML) | First available wins |
+| Network | `GetIfTable2` | Physical adapters only (no double-counting via Hyper-V/WSL/VPN adapters). Orange = download, pink = upload; scale adapts to the visible peak |
+
+Windows has **no built-in API for real CPU/GPU die temperatures**; reading them needs
+a kernel driver. Without extra software you get the ACPI thermal zones (board/chassis sensors).
+For full temperatures, run one of these in the background and RustMon picks it up
+automatically (no restart needed):
+
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (free, open source).
+  Run it as administrator; its WMI provider is on by default. Tip: Options → "Start minimized" + "Run on Windows startup".
+- [HWiNFO](https://www.hwinfo.com/) with *Settings → Shared Memory Support* enabled.
+

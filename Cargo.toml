@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "A tiny GKrellM-style floating resource monitor for Windows"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies.windows]
 version = "0.61"
 features = [
@@ -22,6 +25,9 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Rpc",
     "Win32_Security",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
 ]
 
 [profile.release]

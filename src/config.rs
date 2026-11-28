@@ -9,6 +9,8 @@ pub struct Config {
     pub y: i32,
     /// Window width in 96-DPI pixels
     pub width: i32,
+    /// Height of each chart (CPU, GPU, network) in 96-DPI pixels
+    pub chart_height: i32,
     /// Whole-window opacity, percent (10..=100)
     pub opacity: u32,
     pub topmost: bool,
@@ -30,6 +32,7 @@ impl Default for Config {
             x: i32::MIN,
             y: i32::MIN,
             width: 180,
+            chart_height: 90,
             opacity: 90,
             topmost: true,
             transparent_bg: false,
@@ -82,6 +85,7 @@ impl Config {
                 "x" => c.x = v.parse().unwrap_or(c.x),
                 "y" => c.y = v.parse().unwrap_or(c.y),
                 "width" => c.width = v.parse::<i32>().unwrap_or(c.width).clamp(120, 400),
+                "chart_height" => c.chart_height = v.parse::<i32>().unwrap_or(c.chart_height).clamp(24, 300),
                 "opacity" => c.opacity = v.parse::<u32>().unwrap_or(c.opacity).clamp(10, 100),
                 "topmost" => c.topmost = parse_bool(v).unwrap_or(c.topmost),
                 "transparent_bg" => c.transparent_bg = parse_bool(v).unwrap_or(c.transparent_bg),
@@ -108,13 +112,14 @@ impl Config {
         let text = format!(
             "# RustMon settings. Most of these can be changed from the right-click menu.\n\
              # sensor_include / sensor_exclude take comma-separated, case-insensitive\n\
-             # substrings matched against sensor labels; restart RustMon after editing them.\n\
-             x = {}\ny = {}\nwidth = {}\nopacity = {}\ntopmost = {}\ntransparent_bg = {}\n\
+             # substrings matched against temperature labels; restart RustMon after editing them.\n\
+             x = {}\ny = {}\nwidth = {}\nchart_height = {}\nopacity = {}\ntopmost = {}\ntransparent_bg = {}\n\
              show_in_taskbar = {}\nlocked = {}\nfahrenheit = {}\ninterval_ms = {}\n\
              sensor_include = {}\nsensor_exclude = {}\n",
             pos(self.x),
             pos(self.y),
             self.width,
+            self.chart_height,
             self.opacity,
             self.topmost,
             self.transparent_bg,

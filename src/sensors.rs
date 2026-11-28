@@ -4,12 +4,13 @@
 //!  * PDH performance counters: CPU (total + per core), GPU engine utilisation,
 //!    ACPI thermal zones.
 //!  * GlobalMemoryStatusEx: RAM.
+//!  * GetIfTable2: network traffic on physical adapters.
 //!  * HWiNFO shared memory, if HWiNFO is running with "Shared Memory Support" on.
 //!  * LibreHardwareMonitor / OpenHardwareMonitor WMI, if one of them is running.
 //!  * NVML (nvml.dll), if an NVIDIA driver is installed.
 //!
-//! Windows has no public API for fan speeds or CPU package temperatures, so those
-//! come from HWiNFO or LibreHardwareMonitor (which ship the required kernel driver).
+//! Windows has no public API for CPU package temperatures, so those come from
+//! HWiNFO or LibreHardwareMonitor (which ship the required kernel driver).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -19,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use windows::core::{s, w, BSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BSTR, VT_I4, VT_R4, VT_R8};
 use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -32,9 +35,8 @@ pub const WM_SENSORS: u32 = WM_APP + 1;
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub label: String,
+    /// Degrees Celsius
     pub value: f32,
-    /// "C" for temperatures, "rpm" or "%" for fans
-    pub unit: &'static str,
 }
 
 #[derive(Clone, Default)]
@@ -44,8 +46,10 @@ pub struct Snapshot {
     pub gpu: Option<f32>,
     pub mem_used: u64,
     pub mem_total: u64,
+    /// Bytes per second, summed over physical adapters
+    pub net_rx: f32,
+    pub net_tx: f32,
     pub temps: Vec<Reading>,
-    pub fans: Vec<Reading>,
     pub source: &'static str,
 }
 
@@ -88,6 +92,7 @@ struct Sampler {
     pdh: Option<Pdh>,
     wmi: Wmi,
     nvml: Option<Nvml>,
+    net: Net,
     filters: Filters,
 }
 
@@ -96,7 +101,9 @@ impl Sampler {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), filters }
+        let mut net = Net::default();
+        net.rates(); // prime the byte counters
+        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net, filters }
     }
 
     fn sample(&mut self) -> Snapshot {
@@ -122,27 +129,24 @@ impl Sampler {
             }
         }
 
+        (s.net_rx, s.net_tx) = self.net.rates();
+
         // Rich sources first; fall back to what Windows exposes on its own.
-        if let Some((t, f)) = read_hwinfo() {
+        if let Some(t) = read_hwinfo() {
             s.temps = t;
-            s.fans = f;
             s.source = "HWiNFO";
-        } else if let Some((t, f)) = self.wmi.read() {
+        } else if let Some(t) = self.wmi.read() {
             s.temps = t;
-            s.fans = f;
             s.source = self.wmi.name;
         } else {
             s.temps = acpi;
             if let Some(n) = self.nvml.as_ref() {
-                let (t, f) = n.read();
-                s.temps.extend(t);
-                s.fans.extend(f);
+                s.temps.extend(n.read());
             }
             s.source = if self.nvml.is_some() { "ACPI+NVML" } else { "ACPI" };
         }
 
         s.temps.retain(|r| self.filters.allows(&r.label));
-        s.fans.retain(|r| self.filters.allows(&r.label));
         s
     }
 }
@@ -304,7 +308,7 @@ impl Pdh {
                 let c = (kelvin - 273.15) as f32;
                 // \_TZ.TZ00 -> TZ00
                 let label = name.rsplit(['.', '\\']).next().unwrap_or(&name).to_uppercase();
-                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c, unit: "C" })
+                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c })
             })
             .collect();
         v.sort_by(|a, b| a.label.cmp(&b.label));
@@ -321,7 +325,7 @@ impl Drop for Pdh {
 // ---------------------------------------------------------------------------
 // HWiNFO shared memory (HWiNFO_SENSORS_SHARED_MEM2, #pragma pack(1))
 
-fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
+fn read_hwinfo() -> Option<Vec<Reading>> {
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")).ok()?;
         let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
@@ -334,7 +338,7 @@ fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
     }
 }
 
-unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> {
+unsafe fn parse_hwinfo(base: *const u8) -> Option<Vec<Reading>> {
     let u32_at = |off: usize| read_unaligned(base.add(off) as *const u32);
     let sig = u32_at(0);
     if sig != 0x4857_6953 && sig != 0x5369_5748 {
@@ -351,24 +355,20 @@ unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> 
         let n = bytes.iter().position(|&b| b == 0).unwrap_or(max);
         String::from_utf8_lossy(&bytes[..n]).into_owned()
     };
-    let (mut temps, mut fans) = (Vec::new(), Vec::new());
+    let mut temps = Vec::new();
     for i in 0..num_reading {
         let r = base.add(off_reading + i * size_reading);
-        let kind = read_unaligned(r as *const u32);
+        if read_unaligned(r as *const u32) != 1 {
+            continue; // 1 = temperature
+        }
         let label = cstr(r.add(140), 128); // user label
         let unit = std::slice::from_raw_parts(r.add(268), 16);
         let value = read_unaligned(r.add(284) as *const f64) as f32;
-        match kind {
-            1 => {
-                let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
-                let c = if f { (value - 32.0) / 1.8 } else { value };
-                temps.push(Reading { label, value: c, unit: "C" });
-            }
-            3 => fans.push(Reading { label, value, unit: "rpm" }),
-            _ => {}
-        }
+        let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
+        let c = if f { (value - 32.0) / 1.8 } else { value };
+        temps.push(Reading { label, value: c });
     }
-    Some((temps, fans))
+    Some(temps)
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +388,7 @@ const WMI_NAMESPACES: [(&str, &str); 2] = [
 ];
 
 impl Wmi {
-    fn read(&mut self) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    fn read(&mut self) -> Option<Vec<Reading>> {
         if self.svc.is_none() {
             if self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
                 return None;
@@ -439,21 +439,16 @@ impl Wmi {
         }
     }
 
-    fn query(&self, svc: &IWbemServices) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    fn query(&self, svc: &IWbemServices) -> Option<Vec<Reading>> {
         let rows = wmi_rows(
             svc,
-            "SELECT Name, SensorType, Value, Parent FROM Sensor WHERE SensorType='Temperature' OR SensorType='Fan'",
-            &["Name", "SensorType", "Value", "Parent"],
+            "SELECT Name, Value, Parent FROM Sensor WHERE SensorType='Temperature'",
+            &["Name", "Value", "Parent"],
         )?;
-        let mut items: Vec<(String, String, f32, bool)> = rows
+        let mut items: Vec<(String, String, f32)> = rows
             .into_iter()
             .filter_map(|r| {
-                Some((
-                    r[0].as_str()?.to_string(),
-                    r[3].as_str().unwrap_or("").to_string(),
-                    r[2].as_num()? as f32,
-                    r[1].as_str()? == "Fan",
-                ))
+                Some((r[0].as_str()?.to_string(), r[2].as_str().unwrap_or("").to_string(), r[1].as_num()? as f32))
             })
             .collect();
         items.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -462,8 +457,8 @@ impl Wmi {
         for it in &items {
             *counts.entry(it.0.as_str()).or_default() += 1;
         }
-        let (mut temps, mut fans) = (Vec::new(), Vec::new());
-        for (name, parent, value, is_fan) in &items {
+        let mut temps = Vec::new();
+        for (name, parent, value) in &items {
             let label = if counts[name.as_str()] > 1 {
                 match self.hw_names.get(parent) {
                     Some(hw) => format!("{} {}", short_hw(hw), name),
@@ -472,13 +467,9 @@ impl Wmi {
             } else {
                 name.clone()
             };
-            if *is_fan {
-                fans.push(Reading { label, value: *value, unit: "rpm" });
-            } else {
-                temps.push(Reading { label, value: *value, unit: "C" });
-            }
+            temps.push(Reading { label, value: *value });
         }
-        Some((temps, fans))
+        Some(temps)
     }
 }
 
@@ -537,13 +528,16 @@ fn wmi_rows(svc: &IWbemServices, wql: &str, cols: &[&str]) -> Option<Vec<Vec<WVa
                     if obj.Get(PCWSTR(c.as_ptr()), 0, &mut v, None, None).is_err() {
                         return WVal::None;
                     }
-                    if let Ok(b) = BSTR::try_from(&v) {
-                        WVal::Str(b.to_string())
-                    } else if let Ok(f) = f64::try_from(&v) {
-                        WVal::Num(f)
-                    } else {
-                        WVal::None
-                    }
+                    let inner = &v.Anonymous.Anonymous;
+                    let out = match inner.vt {
+                        VT_BSTR => WVal::Str(inner.Anonymous.bstrVal.to_string()),
+                        VT_R4 => WVal::Num(inner.Anonymous.fltVal as f64),
+                        VT_R8 => WVal::Num(inner.Anonymous.dblVal),
+                        VT_I4 => WVal::Num(inner.Anonymous.lVal as f64),
+                        _ => WVal::None,
+                    };
+                    let _ = VariantClear(&mut v);
+                    out
                 })
                 .collect();
             out.push(row);
@@ -561,11 +555,9 @@ type FnCount = unsafe extern "C" fn(*mut u32) -> i32;
 type FnHandle = unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32;
 type FnName = unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> i32;
 type FnTemp = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
-type FnFan = unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32;
 
 struct Nvml {
     get_temp: FnTemp,
-    get_fan: FnFan,
     devices: Vec<(String, NvmlDevice)>,
     _lib: HMODULE,
 }
@@ -577,7 +569,7 @@ impl Nvml {
     fn load() -> Option<Self> {
         unsafe {
             let lib = LoadLibraryW(w!("nvml.dll"))
-                .or_else(|_| LoadLibraryW(w!("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll")))
+                .or_else(|_| LoadLibraryW(w!(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll")))
                 .ok()?;
             macro_rules! sym {
                 ($name:expr, $t:ty) => {
@@ -589,7 +581,6 @@ impl Nvml {
             let handle: FnHandle = sym!(s!("nvmlDeviceGetHandleByIndex_v2"), FnHandle);
             let name: FnName = sym!(s!("nvmlDeviceGetName"), FnName);
             let get_temp: FnTemp = sym!(s!("nvmlDeviceGetTemperature"), FnTemp);
-            let get_fan: FnFan = sym!(s!("nvmlDeviceGetFanSpeed"), FnFan);
             if init() != 0 {
                 return None;
             }
@@ -612,21 +603,69 @@ impl Nvml {
                 };
                 devices.push((label, d));
             }
-            Some(Self { get_temp, get_fan, devices, _lib: lib })
+            Some(Self { get_temp, devices, _lib: lib })
         }
     }
 
-    fn read(&self) -> (Vec<Reading>, Vec<Reading>) {
-        let (mut t, mut f) = (Vec::new(), Vec::new());
+    fn read(&self) -> Vec<Reading> {
+        let mut t = Vec::new();
         for (name, d) in &self.devices {
             let mut v = 0u32;
             if unsafe { (self.get_temp)(*d, 0, &mut v) } == 0 {
-                t.push(Reading { label: name.clone(), value: v as f32, unit: "C" });
-            }
-            if unsafe { (self.get_fan)(*d, &mut v) } == 0 {
-                f.push(Reading { label: name.clone(), value: v as f32, unit: "%" });
+                t.push(Reading { label: name.clone(), value: v as f32 });
             }
         }
-        (t, f)
+        t
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network traffic: byte counters of physical, connected adapters.
+// Virtual adapters (Hyper-V/WSL/VPN) and filter-driver duplicates are skipped so
+// the same traffic isn't counted twice.
+
+#[derive(Default)]
+struct Net {
+    last: Option<(u64, u64, Instant)>,
+}
+
+impl Net {
+    /// (received, sent) in bytes/second since the previous call.
+    fn rates(&mut self) -> (f32, f32) {
+        let Some((rx, tx)) = Self::totals() else { return (0.0, 0.0) };
+        let now = Instant::now();
+        let out = match self.last {
+            Some((prx, ptx, t)) => {
+                let dt = now.duration_since(t).as_secs_f32().max(0.001);
+                // saturating_sub: an adapter going away makes the totals drop
+                (rx.saturating_sub(prx) as f32 / dt, tx.saturating_sub(ptx) as f32 / dt)
+            }
+            None => (0.0, 0.0),
+        };
+        self.last = Some((rx, tx, now));
+        out
+    }
+
+    fn totals() -> Option<(u64, u64)> {
+        unsafe {
+            let mut table: *mut MIB_IF_TABLE2 = null_mut();
+            if GetIfTable2(&mut table).0 != 0 || table.is_null() {
+                return None;
+            }
+            let t = &*table;
+            let rows = std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize);
+            let (mut rx, mut tx) = (0u64, 0u64);
+            for r in rows {
+                let flags = r.InterfaceAndOperStatusFlags._bitfield;
+                let hardware = flags & 0x1 != 0;
+                let filter = flags & 0x2 != 0;
+                if hardware && !filter && r.OperStatus == IfOperStatusUp {
+                    rx += r.InOctets;
+                    tx += r.OutOctets;
+                }
+            }
+            FreeMibTable(table as *const c_void);
+            Some((rx, tx))
+        }
     }
 }

@@ -1,0 +1,2 @@
+// Resource id 1 = app icon (first icon also becomes the .exe icon in Explorer)
+1 ICON "rustmon.ico"
