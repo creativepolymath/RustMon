@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, read_unaligned};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,8 +36,9 @@ pub const WM_SENSORS: u32 = WM_APP + 1;
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub label: String,
-    /// Degrees Celsius
+    /// Degrees Celsius for temperatures; rpm or percent for fans (see `unit`)
     pub value: f32,
+    pub unit: &'static str,
 }
 
 #[derive(Clone, Default)]
@@ -49,33 +51,25 @@ pub struct Snapshot {
     /// Bytes per second, summed over physical adapters
     pub net_rx: f32,
     pub net_tx: f32,
+    /// Every temperature / fan sensor found; the UI decides which to show.
     pub temps: Vec<Reading>,
+    pub fans: Vec<Reading>,
     pub source: &'static str,
+    /// True when a source that can read fans (HWiNFO / LHM / NVML) is active.
+    pub fan_capable: bool,
 }
 
-pub struct Filters {
-    include: Vec<String>,
-    exclude: Vec<String>,
-}
-
-impl Filters {
-    pub fn new(include: &[String], exclude: &[String]) -> Self {
-        Self { include: include.to_vec(), exclude: exclude.to_vec() }
-    }
-    fn allows(&self, label: &str) -> bool {
-        let l = label.to_lowercase();
-        (self.include.is_empty() || self.include.iter().any(|s| l.contains(s.as_str())))
-            && !self.exclude.iter().any(|s| l.contains(s.as_str()))
-    }
-}
-
-pub fn run(shared: Arc<Mutex<Option<Snapshot>>>, hwnd: isize, interval_ms: u32, filters: Filters) {
-    let mut sampler = Sampler::new(filters);
+/// Sensor thread. Set `rescan` to force every source to be probed again right away.
+pub fn run(shared: Arc<Mutex<Option<Snapshot>>>, hwnd: isize, interval_ms: u32, rescan: Arc<AtomicBool>) {
+    let mut sampler = Sampler::new();
     let interval = Duration::from_millis(interval_ms as u64);
     // Rate counters need two samples spaced apart before they mean anything.
     std::thread::sleep(Duration::from_millis(400));
     loop {
         let t0 = Instant::now();
+        if rescan.swap(false, Ordering::Relaxed) {
+            sampler.rescan();
+        }
         let snap = sampler.sample();
         *shared.lock().unwrap() = Some(snap);
         let posted = unsafe {
@@ -84,7 +78,10 @@ pub fn run(shared: Arc<Mutex<Option<Snapshot>>>, hwnd: isize, interval_ms: u32, 
         if posted.is_err() {
             break; // window is gone
         }
-        std::thread::sleep(interval.saturating_sub(t0.elapsed()));
+        // Sleep in small steps so a rescan request is picked up quickly.
+        while t0.elapsed() < interval && !rescan.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50).min(interval.saturating_sub(t0.elapsed())));
+        }
     }
 }
 
@@ -93,17 +90,24 @@ struct Sampler {
     wmi: Wmi,
     nvml: Option<Nvml>,
     net: Net,
-    filters: Filters,
 }
 
 impl Sampler {
-    fn new(filters: Filters) -> Self {
+    fn new() -> Self {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let mut net = Net::default();
         net.rates(); // prime the byte counters
-        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net, filters }
+        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net }
+    }
+
+    /// Drop cached connections so the next sample probes every source from scratch.
+    fn rescan(&mut self) {
+        self.wmi = Wmi::default();
+        if self.nvml.is_none() {
+            self.nvml = Nvml::load();
+        }
     }
 
     fn sample(&mut self) -> Snapshot {
@@ -131,22 +135,23 @@ impl Sampler {
 
         (s.net_rx, s.net_tx) = self.net.rates();
 
-        // Rich sources first; fall back to what Windows exposes on its own.
-        if let Some(t) = read_hwinfo() {
-            s.temps = t;
-            s.source = "HWiNFO";
-        } else if let Some(t) = self.wmi.read() {
-            s.temps = t;
-            s.source = self.wmi.name;
+        // Rich sources first (they see motherboard/CPU/GPU/drive sensors and fans);
+        // fall back to what Windows exposes on its own.
+        if let Some((t, f)) = read_hwinfo() {
+            (s.temps, s.fans, s.source, s.fan_capable) = (t, f, "HWiNFO", true);
+        } else if let Some((t, f)) = self.wmi.read() {
+            (s.temps, s.fans, s.source, s.fan_capable) = (t, f, self.wmi.name, true);
         } else {
             s.temps = acpi;
+            s.source = "ACPI";
             if let Some(n) = self.nvml.as_ref() {
-                s.temps.extend(n.read());
+                let (t, f) = n.read();
+                s.temps.extend(t);
+                s.fans = f;
+                s.source = "ACPI+NVML";
+                s.fan_capable = true;
             }
-            s.source = if self.nvml.is_some() { "ACPI+NVML" } else { "ACPI" };
         }
-
-        s.temps.retain(|r| self.filters.allows(&r.label));
         s
     }
 }
@@ -308,7 +313,7 @@ impl Pdh {
                 let c = (kelvin - 273.15) as f32;
                 // \_TZ.TZ00 -> TZ00
                 let label = name.rsplit(['.', '\\']).next().unwrap_or(&name).to_uppercase();
-                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c })
+                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c, unit: "C" })
             })
             .collect();
         v.sort_by(|a, b| a.label.cmp(&b.label));
@@ -325,7 +330,7 @@ impl Drop for Pdh {
 // ---------------------------------------------------------------------------
 // HWiNFO shared memory (HWiNFO_SENSORS_SHARED_MEM2, #pragma pack(1))
 
-fn read_hwinfo() -> Option<Vec<Reading>> {
+fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")).ok()?;
         let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
@@ -338,7 +343,7 @@ fn read_hwinfo() -> Option<Vec<Reading>> {
     }
 }
 
-unsafe fn parse_hwinfo(base: *const u8) -> Option<Vec<Reading>> {
+unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> {
     let u32_at = |off: usize| read_unaligned(base.add(off) as *const u32);
     let sig = u32_at(0);
     if sig != 0x4857_6953 && sig != 0x5369_5748 {
@@ -355,20 +360,25 @@ unsafe fn parse_hwinfo(base: *const u8) -> Option<Vec<Reading>> {
         let n = bytes.iter().position(|&b| b == 0).unwrap_or(max);
         String::from_utf8_lossy(&bytes[..n]).into_owned()
     };
-    let mut temps = Vec::new();
+    let (mut temps, mut fans) = (Vec::new(), Vec::new());
     for i in 0..num_reading {
         let r = base.add(off_reading + i * size_reading);
-        if read_unaligned(r as *const u32) != 1 {
-            continue; // 1 = temperature
+        let kind = read_unaligned(r as *const u32); // 1 = temperature, 3 = fan
+        if kind != 1 && kind != 3 {
+            continue;
         }
         let label = cstr(r.add(140), 128); // user label
         let unit = std::slice::from_raw_parts(r.add(268), 16);
         let value = read_unaligned(r.add(284) as *const f64) as f32;
-        let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
-        let c = if f { (value - 32.0) / 1.8 } else { value };
-        temps.push(Reading { label, value: c });
+        if kind == 1 {
+            let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
+            let c = if f { (value - 32.0) / 1.8 } else { value };
+            temps.push(Reading { label, value: c, unit: "C" });
+        } else {
+            fans.push(Reading { label, value, unit: "rpm" });
+        }
     }
-    Some(temps)
+    (!temps.is_empty() || !fans.is_empty()).then_some((temps, fans))
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +398,7 @@ const WMI_NAMESPACES: [(&str, &str); 2] = [
 ];
 
 impl Wmi {
-    fn read(&mut self) -> Option<Vec<Reading>> {
+    fn read(&mut self) -> Option<(Vec<Reading>, Vec<Reading>)> {
         if self.svc.is_none() {
             if self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
                 return None;
@@ -439,16 +449,21 @@ impl Wmi {
         }
     }
 
-    fn query(&self, svc: &IWbemServices) -> Option<Vec<Reading>> {
+    fn query(&self, svc: &IWbemServices) -> Option<(Vec<Reading>, Vec<Reading>)> {
         let rows = wmi_rows(
             svc,
-            "SELECT Name, Value, Parent FROM Sensor WHERE SensorType='Temperature'",
-            &["Name", "Value", "Parent"],
+            "SELECT Name, Value, Parent, SensorType FROM Sensor WHERE SensorType='Temperature' OR SensorType='Fan'",
+            &["Name", "Value", "Parent", "SensorType"],
         )?;
-        let mut items: Vec<(String, String, f32)> = rows
+        let mut items: Vec<(String, String, f32, bool)> = rows
             .into_iter()
             .filter_map(|r| {
-                Some((r[0].as_str()?.to_string(), r[2].as_str().unwrap_or("").to_string(), r[1].as_num()? as f32))
+                Some((
+                    r[0].as_str()?.to_string(),
+                    r[2].as_str().unwrap_or("").to_string(),
+                    r[1].as_num()? as f32,
+                    r[3].as_str()? == "Fan",
+                ))
             })
             .collect();
         items.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -457,8 +472,8 @@ impl Wmi {
         for it in &items {
             *counts.entry(it.0.as_str()).or_default() += 1;
         }
-        let mut temps = Vec::new();
-        for (name, parent, value) in &items {
+        let (mut temps, mut fans) = (Vec::new(), Vec::new());
+        for (name, parent, value, is_fan) in &items {
             let label = if counts[name.as_str()] > 1 {
                 match self.hw_names.get(parent) {
                     Some(hw) => format!("{} {}", short_hw(hw), name),
@@ -467,9 +482,14 @@ impl Wmi {
             } else {
                 name.clone()
             };
-            temps.push(Reading { label, value: *value });
+            if *is_fan {
+                fans.push(Reading { label, value: *value, unit: "rpm" });
+            } else {
+                temps.push(Reading { label, value: *value, unit: "C" });
+            }
         }
-        Some(temps)
+        // A monitor app that exposes nothing (e.g. not elevated) shouldn't hide the ACPI fallback.
+        (!temps.is_empty() || !fans.is_empty()).then_some((temps, fans))
     }
 }
 
@@ -555,9 +575,11 @@ type FnCount = unsafe extern "C" fn(*mut u32) -> i32;
 type FnHandle = unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32;
 type FnName = unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> i32;
 type FnTemp = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
+type FnFan = unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32;
 
 struct Nvml {
     get_temp: FnTemp,
+    get_fan: Option<FnFan>,
     devices: Vec<(String, NvmlDevice)>,
     _lib: HMODULE,
 }
@@ -581,6 +603,8 @@ impl Nvml {
             let handle: FnHandle = sym!(s!("nvmlDeviceGetHandleByIndex_v2"), FnHandle);
             let name: FnName = sym!(s!("nvmlDeviceGetName"), FnName);
             let get_temp: FnTemp = sym!(s!("nvmlDeviceGetTemperature"), FnTemp);
+            // Optional: older drivers may lack it, and fanless cards return an error per call.
+            let get_fan: Option<FnFan> = GetProcAddress(lib, s!("nvmlDeviceGetFanSpeed")).map(|p| std::mem::transmute::<_, FnFan>(p));
             if init() != 0 {
                 return None;
             }
@@ -603,19 +627,24 @@ impl Nvml {
                 };
                 devices.push((label, d));
             }
-            Some(Self { get_temp, devices, _lib: lib })
+            Some(Self { get_temp, get_fan, devices, _lib: lib })
         }
     }
 
-    fn read(&self) -> Vec<Reading> {
-        let mut t = Vec::new();
+    fn read(&self) -> (Vec<Reading>, Vec<Reading>) {
+        let (mut t, mut f) = (Vec::new(), Vec::new());
         for (name, d) in &self.devices {
             let mut v = 0u32;
             if unsafe { (self.get_temp)(*d, 0, &mut v) } == 0 {
-                t.push(Reading { label: name.clone(), value: v as f32 });
+                t.push(Reading { label: name.clone(), value: v as f32, unit: "C" });
+            }
+            if let Some(get_fan) = self.get_fan {
+                if unsafe { get_fan(*d, &mut v) } == 0 {
+                    f.push(Reading { label: format!("{name} fan"), value: v as f32, unit: "%" });
+                }
             }
         }
-        t
+        (t, f)
     }
 }
 

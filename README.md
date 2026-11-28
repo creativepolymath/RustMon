@@ -3,7 +3,7 @@
 A tiny GKrellM-style system monitor for Windows, written in Rust with plain Win32 + GDI
 (no web view, no GPU context). ~350 KB exe, ~10 MB private memory, near-zero CPU.
 
-Shows: host + clock, CPU chart + per-core bars, GPU chart, network traffic chart, memory, temperatures, uptime.
+Shows: host + clock, CPU chart + per-core bars, GPU chart, network traffic chart, memory, temperatures, fans, uptime.
 
 ## Build / run
 
@@ -18,14 +18,18 @@ and re-run the generator: `powershell -NoProfile -File assets\make_icon.ps1`.
 ## Using it
 
 - **Drag** anywhere to move; it snaps to screen edges. Position is remembered.
-- **Right-click** for the menu: Always on top, Transparent background, Opacity, Width,
+- **Right-click** for the menu: Sensors, Always on top, Transparent background, Opacity, Width,
   Lock position, Show in taskbar, Fahrenheit, Edit config, Exit.
 - **Ctrl + mouse wheel** changes opacity.
 - *Transparent background* makes the panel background see-through (only charts and text remain);
   clicks on the see-through parts pass to the window underneath.
+- **Sensors menu** lists every temperature and fan sensor found, with live values. Tick or untick
+  each one to show or hide it; *Rescan now* probes all sources again immediately (they are also
+  re-probed automatically every 10 s, so starting LibreHardwareMonitor later just works).
+  *Hide stopped fans* (on by default) hides 0 rpm readings, which are usually empty headers.
 
 Settings live in `%APPDATA%\RustMon\rustmon.ini`. `sensor_include` / `sensor_exclude` take
-comma-separated substrings to filter the temperature list, and `chart_height` sets the
+comma-separated substrings to filter the temperature/fan lists, and `chart_height` sets the
 height of the CPU/GPU/network charts (default 90). Restart after editing these.
 
 ## Where the numbers come from
@@ -36,14 +40,17 @@ height of the CPU/GPU/network charts (default 90). Restart after editing these.
 | GPU usage | PDH `GPU Engine` counters | Any vendor (AMD / Intel / NVIDIA) |
 | Memory | `GlobalMemoryStatusEx` | |
 | Temperatures | HWiNFO → LibreHardwareMonitor → ACPI thermal zones (+ NVML) | First available wins |
+| Fans | HWiNFO → LibreHardwareMonitor → NVML (GPU fan %) | Motherboard, CPU and GPU fans |
 | Network | `GetIfTable2` | Physical adapters only (no double-counting via Hyper-V/WSL/VPN adapters). Orange = download, pink = upload; scale adapts to the visible peak |
 
-Windows has **no built-in API for real CPU/GPU die temperatures**; reading them needs
+Windows has **no built-in API for fan speeds or real CPU/GPU die temperatures**; reading them needs
 a kernel driver. Without extra software you get the ACPI thermal zones (board/chassis sensors).
-For full temperatures, run one of these in the background and RustMon picks it up
+For full temperatures and fans, run one of these in the background and RustMon picks it up
 automatically (no restart needed):
 
 - [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (free, open source).
   Run it as administrator; its WMI provider is on by default. Tip: Options → "Start minimized" + "Run on Windows startup".
 - [HWiNFO](https://www.hwinfo.com/) with *Settings → Shared Memory Support* enabled.
 
+
+Laptop fans are often controlled by the embedded controller and may not be visible even to these tools.

@@ -7,10 +7,11 @@ mod sensors;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use config::Config;
-use sensors::{Snapshot, WM_SENSORS};
+use sensors::{Reading, Snapshot, WM_SENSORS};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -29,6 +30,10 @@ const ID_LOCK: usize = 4;
 const ID_FAHRENHEIT: usize = 5;
 const ID_OPEN_CFG: usize = 6;
 const ID_EXIT: usize = 7;
+const ID_RESCAN: usize = 8;
+const ID_STOPPED_FANS: usize = 9;
+const ID_TEMP_SENSOR: usize = 5000; // + index into snapshot temps
+const ID_FAN_SENSOR: usize = 7000; // + index into snapshot fans
 const ID_OPACITY: usize = 100; // + percent
 const ID_WIDTH: usize = 1000; // + width
 
@@ -101,6 +106,7 @@ fn temp_color(c: f32) -> COLORREF {
 struct App {
     cfg: Config,
     shared: Arc<Mutex<Option<Snapshot>>>,
+    rescan: Arc<AtomicBool>,
     snap: Snapshot,
     cpu_hist: VecDeque<f32>,
     gpu_hist: VecDeque<f32>,
@@ -174,9 +180,27 @@ impl App {
         y += if s.gpu.is_some() { ch } else { ROW_H } + GAP; // GPU
         y += ch + GAP; // network
         y += BAR_H + GAP; // memory
-        y += TITLE_H + ROW_H * s.temps.len().max(1) as i32 + GAP;
+        y += TITLE_H + ROW_H * self.visible_temps().len().max(1) as i32 + GAP;
+        let fans = self.visible_fans().len() as i32;
+        if fans > 0 {
+            y += TITLE_H + ROW_H * fans + GAP;
+        } else if !s.fan_capable {
+            y += TITLE_H + ROW_H + GAP; // hint row
+        }
         y += FOOTER_H + PAD;
         self.px(y)
+    }
+
+    fn visible_temps(&self) -> Vec<&Reading> {
+        self.snap.temps.iter().filter(|r| self.cfg.shows_sensor(&r.label)).collect()
+    }
+
+    fn visible_fans(&self) -> Vec<&Reading> {
+        self.snap
+            .fans
+            .iter()
+            .filter(|r| self.cfg.shows_sensor(&r.label) && !(self.cfg.hide_stopped_fans && r.value <= 0.0))
+            .collect()
     }
 
     /// Take a fresh snapshot from the sensor thread. Returns the new height if it changed.
@@ -318,8 +342,20 @@ impl App {
         y += bh + self.px(GAP);
 
         // Temperatures
-        y = self.list(hdc, y, "Temperatures", &s.temps, &t, |r| (self.fmt_temp(r.value), temp_color(r.value)));
+        let temps = self.visible_temps();
+        y = self.list(hdc, y, "Temperatures", &temps, "none", &t, |r| (self.fmt_temp(r.value), temp_color(r.value)));
         y += self.px(GAP);
+
+        // Fans: only when a fan-capable source is present, with a hint otherwise.
+        let fans = self.visible_fans();
+        if !fans.is_empty() || !s.fan_capable {
+            let hint = "needs LibreHardwareMonitor";
+            y = self.list(hdc, y, "Fans", &fans, hint, &t, |r| {
+                let v = if r.unit == "%" { format!("{:.0}%", r.value) } else { format!("{:.0} rpm", r.value) };
+                (v, t.text)
+            });
+            y += self.px(GAP);
+        }
 
         // Footer: uptime + data source
         let fh = self.px(FOOTER_H);
@@ -336,9 +372,10 @@ impl App {
         hdc: HDC,
         mut y: i32,
         title: &str,
-        items: &[sensors::Reading],
+        items: &[&Reading],
+        empty_msg: &str,
         t: &Theme,
-        val: impl Fn(&sensors::Reading) -> (String, COLORREF),
+        val: impl Fn(&Reading) -> (String, COLORREF),
     ) -> i32 {
         let shadow = self.cfg.transparent_bg;
         let (x0, x1) = (self.px(PAD + 2), self.width_px() - self.px(PAD + 2));
@@ -350,16 +387,16 @@ impl App {
         y += th;
         if items.is_empty() {
             SelectObject(hdc, self.font_small.into());
-            text(hdc, "none", RECT { left: x0, top: y, right: x1, bottom: y + rh }, DT_LEFT, t.dim, shadow);
+            text(hdc, empty_msg, RECT { left: x0, top: y, right: x1, bottom: y + rh }, DT_LEFT | DT_END_ELLIPSIS, t.dim, shadow);
             return y + rh;
         }
-        for it in items {
+        for &it in items {
             let (v, c) = val(it);
             let r = RECT { left: x0, top: y, right: x1, bottom: y + rh };
             SelectObject(hdc, self.font_bold.into());
             text(hdc, &v, r, DT_RIGHT, c, shadow);
             SelectObject(hdc, self.font.into());
-            let lr = RECT { right: x1 - self.px(46), ..r };
+            let lr = RECT { right: x1 - self.px(64), ..r };
             text(hdc, &it.label, lr, DT_LEFT | DT_END_ELLIPSIS, t.dim, shadow);
             y += rh;
         }
@@ -540,9 +577,42 @@ unsafe fn resize(hwnd: HWND) {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    let Some(cfg) = with_app(|a| a.cfg.clone()) else { return };
+    let Some((cfg, temps, fans, source)) =
+        with_app(|a| (a.cfg.clone(), a.snap.temps.clone(), a.snap.fans.clone(), a.snap.source))
+    else {
+        return;
+    };
     let Ok(m) = CreatePopupMenu() else { return };
     let chk = |b: bool| if b { MF_STRING | MF_CHECKED } else { MF_STRING };
+
+    // Sensors: every temperature/fan found by the last scan, tick to show.
+    if let Ok(sub) = CreatePopupMenu() {
+        let header = |text: String| {
+            let w = wide(&text);
+            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, PCWSTR(w.as_ptr()));
+        };
+        let src = if source.is_empty() { "scanning..." } else { source };
+        header(format!("Source: {src}"));
+        let _ = AppendMenuW(sub, MF_STRING, ID_RESCAN, w!("Rescan now"));
+        let _ = AppendMenuW(sub, chk(cfg.hide_stopped_fans), ID_STOPPED_FANS, w!("Hide stopped fans"));
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+        header(format!("Temperatures ({})", temps.len()));
+        for (i, r) in temps.iter().enumerate() {
+            let label = wide(&format!("{}\t{:.0}°C", r.label, r.value));
+            let _ = AppendMenuW(sub, chk(cfg.shows_sensor(&r.label)), ID_TEMP_SENSOR + i, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+        header(format!("Fans ({})", fans.len()));
+        if fans.is_empty() {
+            header("none - needs LibreHardwareMonitor or HWiNFO".into());
+        }
+        for (i, r) in fans.iter().enumerate() {
+            let label = wide(&format!("{}\t{:.0} {}", r.label, r.value, r.unit));
+            let _ = AppendMenuW(sub, chk(cfg.shows_sensor(&r.label)), ID_FAN_SENSOR + i, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Sensors"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+    }
     let _ = AppendMenuW(m, chk(cfg.topmost), ID_TOPMOST, w!("Always on top"));
     let _ = AppendMenuW(m, chk(cfg.transparent_bg), ID_TRANSPARENT_BG, w!("Transparent background"));
     if let Ok(sub) = CreatePopupMenu() {
@@ -616,6 +686,31 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_EXIT => {
             let _ = DestroyWindow(hwnd);
             return;
+        }
+        ID_RESCAN => {
+            with_app(|a| a.rescan.store(true, Ordering::Relaxed));
+        }
+        ID_STOPPED_FANS => {
+            with_app(|a| a.cfg.hide_stopped_fans = !a.cfg.hide_stopped_fans);
+            resize(hwnd);
+        }
+        c if (ID_TEMP_SENSOR..ID_TEMP_SENSOR + temps.len()).contains(&c)
+            || (ID_FAN_SENSOR..ID_FAN_SENSOR + fans.len()).contains(&c) =>
+        {
+            let label = if c >= ID_FAN_SENSOR {
+                fans[c - ID_FAN_SENSOR].label.clone()
+            } else {
+                temps[c - ID_TEMP_SENSOR].label.clone()
+            };
+            with_app(|a| {
+                let h = &mut a.cfg.hidden_sensors;
+                if let Some(pos) = h.iter().position(|x| *x == label) {
+                    h.remove(pos);
+                } else {
+                    h.push(label);
+                }
+            });
+            resize(hwnd);
         }
         c if (ID_WIDTH..ID_WIDTH + 1000).contains(&c) => {
             with_app(|a| a.cfg.width = (c - ID_WIDTH) as i32);
@@ -750,10 +845,12 @@ fn main() -> Result<()> {
         RegisterClassExW(&wc);
 
         let shared = Arc::new(Mutex::new(None));
+        let rescan = Arc::new(AtomicBool::new(false));
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 cfg: cfg.clone(),
                 shared: shared.clone(),
+                rescan: rescan.clone(),
                 snap: Snapshot::default(),
                 cpu_hist: VecDeque::with_capacity(HISTORY),
                 gpu_hist: VecDeque::with_capacity(HISTORY),
@@ -806,10 +903,10 @@ fn main() -> Result<()> {
         apply_layered(hwnd, &cfg);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        let filters = sensors::Filters::new(&cfg.sensor_include, &cfg.sensor_exclude);
+
         let hw = hwnd.0 as isize;
         let interval = cfg.interval_ms;
-        std::thread::spawn(move || sensors::run(shared, hw, interval, filters));
+        std::thread::spawn(move || sensors::run(shared, hw, interval, rescan));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

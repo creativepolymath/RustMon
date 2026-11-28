@@ -24,6 +24,10 @@ pub struct Config {
     pub sensor_include: Vec<String>,
     /// Comma-separated, case-insensitive substrings. Matching sensors are hidden.
     pub sensor_exclude: Vec<String>,
+    /// Exact sensor labels hidden from the right-click Sensors menu ('|'-separated in the file).
+    pub hidden_sensors: Vec<String>,
+    /// Hide fans reading 0 rpm (usually empty motherboard headers).
+    pub hide_stopped_fans: bool,
 }
 
 impl Default for Config {
@@ -42,6 +46,8 @@ impl Default for Config {
             interval_ms: 1000,
             sensor_include: Vec::new(),
             sensor_exclude: Vec::new(),
+            hidden_sensors: Vec::new(),
+            hide_stopped_fans: true,
         }
     }
 }
@@ -97,6 +103,11 @@ impl Config {
                 }
                 "sensor_include" => c.sensor_include = parse_list(v),
                 "sensor_exclude" => c.sensor_exclude = parse_list(v),
+                "hidden_sensors" => {
+                    c.hidden_sensors =
+                        v.split('|').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                }
+                "hide_stopped_fans" => c.hide_stopped_fans = parse_bool(v).unwrap_or(c.hide_stopped_fans),
                 _ => {}
             }
         }
@@ -112,10 +123,12 @@ impl Config {
         let text = format!(
             "# RustMon settings. Most of these can be changed from the right-click menu.\n\
              # sensor_include / sensor_exclude take comma-separated, case-insensitive\n\
-             # substrings matched against temperature labels; restart RustMon after editing them.\n\
+             # substrings matched against temperature/fan labels. hidden_sensors holds exact\n\
+             # labels ('|'-separated) and is easiest to manage from right-click > Sensors.\n\
+             # Restart RustMon after editing this file by hand.\n\
              x = {}\ny = {}\nwidth = {}\nchart_height = {}\nopacity = {}\ntopmost = {}\ntransparent_bg = {}\n\
              show_in_taskbar = {}\nlocked = {}\nfahrenheit = {}\ninterval_ms = {}\n\
-             sensor_include = {}\nsensor_exclude = {}\n",
+             sensor_include = {}\nsensor_exclude = {}\nhidden_sensors = {}\nhide_stopped_fans = {}\n",
             pos(self.x),
             pos(self.y),
             self.width,
@@ -129,7 +142,17 @@ impl Config {
             self.interval_ms,
             self.sensor_include.join(", "),
             self.sensor_exclude.join(", "),
+            self.hidden_sensors.join(" | "),
+            self.hide_stopped_fans,
         );
         let _ = std::fs::write(p, text);
+    }
+
+    /// Whether a temperature/fan sensor with this label should be displayed.
+    pub fn shows_sensor(&self, label: &str) -> bool {
+        let l = label.to_lowercase();
+        (self.sensor_include.is_empty() || self.sensor_include.iter().any(|s| l.contains(s.as_str())))
+            && !self.sensor_exclude.iter().any(|s| l.contains(s.as_str()))
+            && !self.hidden_sensors.iter().any(|h| h == label)
     }
 }
