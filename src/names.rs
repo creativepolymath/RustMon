@@ -188,6 +188,55 @@ fn fan(id: &str, name: &str, unit: Option<String>) -> Named {
     Named { cat: Cat::Board, device: t, unit: None, part: String::new() }
 }
 
+/// Guess a category from a bare label (sources without sensor ids, e.g. HWiNFO).
+pub fn category_from_label(label: &str) -> Option<Cat> {
+    let l = label.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
+    if has(&["gpu"]) {
+        Some(Cat::Gpu)
+    } else if has(&["cpu", "tctl", "tdie", "package", "core"]) {
+        Some(Cat::Cpu)
+    } else if has(&["dimm", "memory", "ddr", "ram"]) {
+        Some(Cat::Ram)
+    } else if has(&["drive", "ssd", "nvme", "disk"]) {
+        Some(Cat::Storage)
+    } else if has(&["motherboard", "system", "chipset", "board", "pch", "thermal zone"]) {
+        Some(Cat::Board)
+    } else {
+        None
+    }
+}
+
+/// One candidate for the compact list: category, preference rank (lower wins), value °C.
+/// Rank 0: the device's headline sensor; 1: its other sensors; 2: embedded-controller readings.
+pub struct Candidate {
+    pub cat: Cat,
+    pub rank: u8,
+    pub value: f32,
+}
+
+/// Compact list: one reading each for CPU, GPU, RAM, SSD and Board, picked by best rank
+/// and then the hottest (so RAM / SSD show the hottest stick / drive).
+pub fn summarize(cands: &[Candidate], storage_word: &str) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    for (cat, label) in [
+        (Cat::Cpu, "CPU"),
+        (Cat::Gpu, "GPU"),
+        (Cat::Ram, "RAM"),
+        (Cat::Storage, storage_word),
+        (Cat::Board, "Board"),
+    ] {
+        let best = cands
+            .iter()
+            .filter(|c| c.cat == cat)
+            .min_by(|a, b| a.rank.cmp(&b.rank).then(b.value.total_cmp(&a.value)));
+        if let Some(c) = best {
+            out.push((label.to_string(), c.value));
+        }
+    }
+    out
+}
+
 /// Compare strings with embedded numbers naturally ("temperature/2" < "temperature/10").
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     fn chunks(s: &str) -> Vec<(bool, &str)> {
@@ -314,6 +363,35 @@ mod tests {
                 "RAM 2", "Board", "Board CPU Core", "Board Sensor 3"
             ]
         );
+    }
+
+    #[test]
+    fn compact_list() {
+        let c = |cat, rank, value| Candidate { cat, rank, value };
+        // Laptop: CPU headline beats EC; GPU only has a secondary sensor; board only via EC.
+        let got = summarize(
+            &[
+                c(Cat::Cpu, 2, 44.0),
+                c(Cat::Cpu, 0, 50.0),
+                c(Cat::Gpu, 1, 49.0),
+                c(Cat::Ram, 0, 44.0),
+                c(Cat::Ram, 2, 37.0),
+                c(Cat::Storage, 0, 36.0),
+                c(Cat::Storage, 1, 40.0),
+                c(Cat::Board, 2, 41.0),
+            ],
+            "SSD",
+        );
+        assert_eq!(
+            got,
+            [("CPU".into(), 50.0), ("GPU".into(), 49.0), ("RAM".into(), 44.0), ("SSD".into(), 36.0), ("Board".into(), 41.0)]
+        );
+        // Two drives: the hotter headline wins.
+        let got = summarize(&[c(Cat::Storage, 0, 38.0), c(Cat::Storage, 0, 45.0)], "SSD");
+        assert_eq!(got, [("SSD".to_string(), 45.0)]);
+        assert_eq!(category_from_label("CPU (Tctl/Tdie)"), Some(Cat::Cpu));
+        assert_eq!(category_from_label("GPU Temperature"), Some(Cat::Gpu));
+        assert_eq!(category_from_label("Drive Temperature"), Some(Cat::Storage));
     }
 
     #[test]

@@ -44,6 +44,37 @@ pub struct Reading {
     /// Degrees Celsius for temperatures; rpm or percent for fans (see `unit`)
     pub value: f32,
     pub unit: &'static str,
+    /// Temperatures: which group it belongs to and how good a stand-in for the whole
+    /// device it is (0 headline, 1 other sensor, 2 embedded-controller reading).
+    pub cat: Option<names::Cat>,
+    pub rank: u8,
+}
+
+impl Reading {
+    pub fn temp(label: String, value: f32, cat: Option<names::Cat>, rank: u8) -> Self {
+        Self { label, value, unit: "C", cat, rank }
+    }
+    pub fn fan(label: String, value: f32, unit: &'static str) -> Self {
+        Self { label, value, unit, cat: None, rank: 0 }
+    }
+}
+
+/// One reading each for CPU, GPU, RAM, SSD and Board from the full temperature list.
+pub fn summarize(temps: &[Reading]) -> Vec<Reading> {
+    let cands: Vec<names::Candidate> = temps
+        .iter()
+        .filter_map(|r| Some(names::Candidate { cat: r.cat?, rank: r.rank, value: r.value }))
+        .collect();
+    // Spinning disks only: call it "Drive" rather than "SSD".
+    let storage = if temps.iter().any(|r| r.cat == Some(names::Cat::Storage) && r.label.starts_with("Drive")) {
+        "Drive"
+    } else {
+        "SSD"
+    };
+    names::summarize(&cands, storage)
+        .into_iter()
+        .map(|(label, v)| Reading::temp(label, v, None, 0))
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -63,6 +94,8 @@ pub struct Snapshot {
     pub net_rx: f32,
     pub net_tx: f32,
     /// Every temperature / fan sensor found; the UI decides which to show.
+    /// One reading each for CPU, GPU, RAM, SSD, Board (the default view).
+    pub temp_summary: Vec<Reading>,
     pub temps: Vec<Reading>,
     pub fans: Vec<Reading>,
     pub source: &'static str,
@@ -189,6 +222,7 @@ impl Sampler {
                 }
             }
         }
+        s.temp_summary = summarize(&s.temps);
         // NVIDIA's own clock reading needs nothing else running.
         if s.gpu_mhz.is_none() {
             s.gpu_mhz = nvml.and_then(|d| d.gpu_mhz);
@@ -401,7 +435,7 @@ impl Pdh {
                 // Same naming as everything else: "Thermal Zone 0"
                 let named = names::classify("", "", &format!("Zone {label}"), Kind::Temp);
                 let label = names::finalize(&[named]).remove(0);
-                (c > -50.0 && c < 150.0).then(|| Reading { label, value: c, unit: "C" })
+                (c > -50.0 && c < 150.0).then(|| Reading::temp(label, c, Some(names::Cat::Board), 1))
             })
             .collect();
         v.sort_by(|a, b| a.label.cmp(&b.label));
@@ -462,9 +496,10 @@ unsafe fn parse_hwinfo(base: *const u8) -> Option<HwData> {
             1 => {
                 let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
                 let c = if f { (value - 32.0) / 1.8 } else { value };
-                d.temps.push(Reading { label, value: c, unit: "C" });
+                let cat = names::category_from_label(&label);
+                d.temps.push(Reading::temp(label, c, cat, 1));
             }
-            3 => d.fans.push(Reading { label, value, unit: "rpm" }),
+            3 => d.fans.push(Reading::fan(label, value, "rpm")),
             _ if label.to_ascii_lowercase().starts_with("gpu clock") => {
                 d.gpu_mhz = Some(d.gpu_mhz.unwrap_or(0.0).max(value));
             }
@@ -626,10 +661,15 @@ pub fn split_readings(items: Vec<RawSensor>) -> Option<HwData> {
             a.1.cat.cmp(&b.1.cat).then(ec(a.0).cmp(&ec(b.0))).then_with(|| names::natural_cmp(&a.0.id, &b.0.id))
         });
         let (sensors, named): (Vec<&RawSensor>, Vec<names::Named>) = rows.into_iter().unzip();
-        for (it, label) in sensors.into_iter().zip(names::finalize(&named)) {
+        let labels = names::finalize(&named);
+        for ((it, n), label) in sensors.into_iter().zip(&named).zip(labels) {
             match kind {
-                Kind::Fan => d.fans.push(Reading { label, value: it.value, unit: "rpm" }),
-                _ => d.temps.push(Reading { label, value: it.value, unit: "C" }),
+                Kind::Fan => d.fans.push(Reading::fan(label, it.value, "rpm")),
+                _ => {
+                    let rank = if ec(it) { 2 } else if n.part.is_empty() { 0 } else { 1 };
+                    let cat = (n.cat != names::Cat::Other).then_some(n.cat);
+                    d.temps.push(Reading::temp(label, it.value, cat, rank));
+                }
             }
         }
     }
@@ -785,11 +825,11 @@ impl Nvml {
             let gpu = if several { format!("GPU {}", i + 1) } else { "GPU".to_string() };
             let mut v = 0u32;
             if unsafe { (self.get_temp)(*d, 0, &mut v) } == 0 {
-                out.temps.push(Reading { label: gpu.clone(), value: v as f32, unit: "C" });
+                out.temps.push(Reading::temp(gpu.clone(), v as f32, Some(names::Cat::Gpu), 0));
             }
             if let Some(get_fan) = self.get_fan {
                 if unsafe { get_fan(*d, &mut v) } == 0 {
-                    out.fans.push(Reading { label: format!("{gpu} Fan"), value: v as f32, unit: "%" });
+                    out.fans.push(Reading::fan(format!("{gpu} Fan"), v as f32, "%"));
                 }
             }
             // NVML_CLOCK_GRAPHICS = 0

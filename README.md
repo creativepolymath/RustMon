@@ -26,7 +26,10 @@ and re-run the generator: `powershell -NoProfile -File assets\make_icon.ps1`.
   uptime, source and clock on one top line). In horizontal mode *Width* sets each column's width.
 - *Transparent background* makes the panel background see-through (only charts and text remain);
   clicks on the see-through parts pass to the window underneath.
-- **Sensor names** follow one scheme, device then part: *CPU*, *CPU CCD 1*, *GPU Hot Spot*, *RAM 2*,
+- **Temperatures** show one reading each for *CPU*, *GPU*, *RAM*, *SSD* and *Board*: the device's headline
+  sensor where it has one (e.g. Tctl/Tdie), otherwise its hottest, and embedded-controller readings only
+  as a fallback. Sensors → *Show every temperature sensor* lists all of them instead.
+- **Sensor names** in the full list follow one scheme, device then part: *CPU*, *CPU CCD 1*, *GPU Hot Spot*, *RAM 2*,
   *SSD Sensor 1*, *Board System*; *(EC)* marks a laptop embedded-controller reading. Devices are numbered
   only when there are several (*SSD 1*, *SSD 2*). Rules live in `src/names.rs`.
 - **Sensors menu** lists every temperature and fan sensor found, with live values. Tick or untick

@@ -37,6 +37,7 @@ const ID_RESCAN: usize = 8;
 const ID_STOPPED_FANS: usize = 9;
 const ID_LAYOUT_VERTICAL: usize = 10;
 const ID_LAYOUT_HORIZONTAL: usize = 11;
+const ID_ALL_TEMPS: usize = 12;
 const ID_TEMP_SENSOR: usize = 5000; // + index into snapshot temps
 const ID_FAN_SENSOR: usize = 7000; // + index into snapshot fans
 const ID_OPACITY: usize = 100; // + percent
@@ -332,7 +333,9 @@ impl App {
     }
 
     fn visible_temps(&self) -> Vec<&Reading> {
-        self.snap.temps.iter().filter(|r| self.cfg.shows_sensor(&r.label)).collect()
+        // Default: one reading each for CPU, GPU, RAM, SSD, Board; optionally every sensor.
+        let list = if self.cfg.all_temps { &self.snap.temps } else { &self.snap.temp_summary };
+        list.iter().filter(|r| self.cfg.shows_sensor(&r.label)).collect()
     }
 
     /// Fans to list. "Hide stopped fans" drops 0 rpm fans only while others are spinning
@@ -837,7 +840,8 @@ unsafe fn resize(hwnd: HWND) {
 
 unsafe fn show_menu(hwnd: HWND) {
     let Some((cfg, temps, fans, source, lhm_state)) = with_app(|a| {
-        (a.cfg.clone(), a.snap.temps.clone(), a.snap.fans.clone(), a.snap.source, a.snap.lhm)
+        let temps = if a.cfg.all_temps { a.snap.temps.clone() } else { a.snap.temp_summary.clone() };
+        (a.cfg.clone(), temps, a.snap.fans.clone(), a.snap.source, a.snap.lhm)
     })
     else {
         return;
@@ -855,6 +859,7 @@ unsafe fn show_menu(hwnd: HWND) {
         header(format!("Source: {src}"));
         let _ = AppendMenuW(sub, MF_STRING, ID_RESCAN, w!("Rescan now"));
         let _ = AppendMenuW(sub, chk(cfg.hide_stopped_fans), ID_STOPPED_FANS, w!("Hide stopped fans while others spin"));
+        let _ = AppendMenuW(sub, chk(cfg.all_temps), ID_ALL_TEMPS, w!("Show every temperature sensor"));
         let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
         header(format!("Temperatures ({})", temps.len()));
         for (i, r) in temps.iter().enumerate() {
@@ -958,6 +963,10 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         ID_LAYOUT_VERTICAL | ID_LAYOUT_HORIZONTAL => {
             with_app(|a| a.cfg.horizontal = cmd == ID_LAYOUT_HORIZONTAL);
+            resize(hwnd);
+        }
+        ID_ALL_TEMPS => {
+            with_app(|a| a.cfg.all_temps = !a.cfg.all_temps);
             resize(hwnd);
         }
         ID_STOPPED_FANS => {
