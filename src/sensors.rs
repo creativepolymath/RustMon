@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::names;
 use windows::core::{s, w, BSTR, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LUID, WPARAM};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -48,6 +49,10 @@ pub struct Reading {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub cpu: f32,
+    /// Current CPU speed in MHz (what Task Manager calls "Speed")
+    pub cpu_mhz: Option<f32>,
+    /// GPU core clock in MHz (needs HWiNFO, LHM or an NVIDIA driver)
+    pub gpu_mhz: Option<f32>,
     pub cores: Vec<f32>,
     pub gpu: Option<f32>,
     /// NPU utilisation, None when the machine has no NPU
@@ -61,6 +66,8 @@ pub struct Snapshot {
     pub temps: Vec<Reading>,
     pub fans: Vec<Reading>,
     pub source: &'static str,
+    /// What RustMon can tell about LibreHardwareMonitor (drives the on-screen hint).
+    pub lhm: crate::lhm::LhmState,
     /// True when a source that can read fans (HWiNFO / LHM / NVML) is active.
     pub fan_capable: bool,
 }
@@ -94,6 +101,7 @@ pub fn run(shared: Arc<Mutex<Option<Snapshot>>>, hwnd: isize, interval_ms: u32, 
 struct Sampler {
     pdh: Option<Pdh>,
     wmi: Wmi,
+    lhm: crate::lhm::Lhm,
     nvml: Option<Nvml>,
     net: Net,
     adapters: Adapters,
@@ -107,12 +115,13 @@ impl Sampler {
         }
         let mut net = Net::default();
         net.rates(); // prime the byte counters
-        Self { pdh: Pdh::new(), wmi: Wmi::default(), nvml: Nvml::load(), net, adapters: Adapters::discover(), npu_seen: false }
+        Self { pdh: Pdh::new(), wmi: Wmi::default(), lhm: Default::default(), nvml: Nvml::load(), net, adapters: Adapters::discover(), npu_seen: false }
     }
 
     /// Drop cached connections so the next sample probes every source from scratch.
     fn rescan(&mut self) {
         self.wmi = Wmi::default();
+        self.lhm = Default::default();
         self.adapters = Adapters::discover();
         if self.nvml.is_none() {
             self.nvml = Nvml::load();
@@ -126,6 +135,7 @@ impl Sampler {
         if let Some(p) = self.pdh.as_mut() {
             p.collect();
             s.cpu = p.cpu_total();
+            s.cpu_mhz = p.cpu_mhz();
             s.cores = p.cores();
             (s.gpu, s.npu) = p.accelerators(&self.adapters);
             // Keep the NPU chart once seen so the window does not jump in height.
@@ -152,20 +162,36 @@ impl Sampler {
 
         // Rich sources first (they see motherboard/CPU/GPU/drive sensors and fans);
         // fall back to what Windows exposes on its own.
-        if let Some((t, f)) = read_hwinfo() {
-            (s.temps, s.fans, s.source, s.fan_capable) = (t, f, "HWiNFO", true);
-        } else if let Some((t, f)) = self.wmi.read() {
-            (s.temps, s.fans, s.source, s.fan_capable) = (t, f, self.wmi.name, true);
+        let hwinfo = read_hwinfo();
+        let lhm_web = if hwinfo.is_some() { None } else { self.lhm.read().and_then(split_readings) };
+        s.lhm = self.lhm.state;
+        let nvml = self.nvml.as_ref().map(|n| n.read());
+        let rich = if let Some(d) = hwinfo {
+            Some((d, "HWiNFO"))
+        } else if let Some(d) = lhm_web {
+            Some((d, "LHM")) // LHM 0.9.6+ (web server)
         } else {
-            s.temps = acpi;
-            s.source = "ACPI";
-            if let Some(n) = self.nvml.as_ref() {
-                let (t, f) = n.read();
-                s.temps.extend(t);
-                s.fans = f;
-                s.source = "ACPI+NVML";
-                s.fan_capable = true;
+            self.wmi.read().map(|d| (d, self.wmi.name)) // older LHM / OpenHardwareMonitor
+        };
+        match rich {
+            Some((d, name)) => {
+                (s.temps, s.fans, s.source, s.fan_capable) = (d.temps, d.fans, name, true);
+                s.gpu_mhz = d.gpu_mhz;
             }
+            None => {
+                s.temps = acpi;
+                s.source = "ACPI";
+                if let Some(d) = nvml.as_ref() {
+                    s.temps.extend(d.temps.iter().cloned());
+                    s.fans = d.fans.clone();
+                    s.source = "ACPI+NVML";
+                    s.fan_capable = true;
+                }
+            }
+        }
+        // NVIDIA's own clock reading needs nothing else running.
+        if s.gpu_mhz.is_none() {
+            s.gpu_mhz = nvml.and_then(|d| d.gpu_mhz);
         }
         s
     }
@@ -208,6 +234,8 @@ const PDH_MORE_DATA: u32 = 0x8000_07D2;
 struct Pdh {
     query: isize,
     cpu_total: Option<isize>,
+    /// (base frequency MHz, % of base the CPU is running at now)
+    cpu_freq: Option<(isize, isize)>,
     cores: Option<isize>,
     gpu: Option<isize>,
     thermal: Option<(isize, bool)>, // (counter, high precision = tenths of Kelvin)
@@ -235,12 +263,16 @@ impl Pdh {
         if unsafe { PdhOpenQueryW(null(), 0, &mut q) } != 0 {
             return None;
         }
-        let mut p = Pdh { query: q, cpu_total: None, cores: None, gpu: None, thermal: None, buf: Vec::new() };
+        let mut p = Pdh { query: q, cpu_total: None, cpu_freq: None, cores: None, gpu: None, thermal: None, buf: Vec::new() };
         // "% Processor Utility" matches Task Manager; older systems only have "% Processor Time".
         p.cpu_total = p
             .add("\\Processor Information(_Total)\\% Processor Utility")
             .or_else(|| p.add("\\Processor(_Total)\\% Processor Time"));
         p.cores = p.add("\\Processor(*)\\% Processor Time");
+        // Task Manager's "Speed": base frequency x current performance (can exceed 100% with boost).
+        p.cpu_freq = p
+            .add("\\Processor Information(_Total)\\Processor Frequency")
+            .zip(p.add("\\Processor Information(_Total)\\% Processor Performance"));
         p.gpu = p.add("\\GPU Engine(*)\\Utilization Percentage");
         p.thermal = p
             .add("\\Thermal Zone Information(*)\\High Precision Temperature")
@@ -284,6 +316,13 @@ impl Pdh {
             return out;
         }
         out
+    }
+
+    fn cpu_mhz(&mut self) -> Option<f32> {
+        let (freq, perf) = self.cpu_freq?;
+        let base = self.array(freq, 0).first()?.1;
+        let pct = self.array(perf, PDH_FMT_NOCAP100).first()?.1;
+        (base > 0.0).then(|| (base * pct / 100.0) as f32)
     }
 
     fn cpu_total(&mut self) -> f32 {
@@ -359,7 +398,10 @@ impl Pdh {
                 let c = (kelvin - 273.15) as f32;
                 // \_TZ.TZ00 -> TZ00
                 let label = name.rsplit(['.', '\\']).next().unwrap_or(&name).to_uppercase();
-                (c > -50.0 && c < 150.0).then(|| Reading { label: format!("Zone {label}"), value: c, unit: "C" })
+                // Same naming as everything else: "Thermal Zone 0"
+                let named = names::classify("", "", &format!("Zone {label}"), Kind::Temp);
+                let label = names::finalize(&[named]).remove(0);
+                (c > -50.0 && c < 150.0).then(|| Reading { label, value: c, unit: "C" })
             })
             .collect();
         v.sort_by(|a, b| a.label.cmp(&b.label));
@@ -376,7 +418,7 @@ impl Drop for Pdh {
 // ---------------------------------------------------------------------------
 // HWiNFO shared memory (HWiNFO_SENSORS_SHARED_MEM2, #pragma pack(1))
 
-fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
+fn read_hwinfo() -> Option<HwData> {
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")).ok()?;
         let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
@@ -389,7 +431,7 @@ fn read_hwinfo() -> Option<(Vec<Reading>, Vec<Reading>)> {
     }
 }
 
-unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> {
+unsafe fn parse_hwinfo(base: *const u8) -> Option<HwData> {
     let u32_at = |off: usize| read_unaligned(base.add(off) as *const u32);
     let sig = u32_at(0);
     if sig != 0x4857_6953 && sig != 0x5369_5748 {
@@ -406,25 +448,30 @@ unsafe fn parse_hwinfo(base: *const u8) -> Option<(Vec<Reading>, Vec<Reading>)> 
         let n = bytes.iter().position(|&b| b == 0).unwrap_or(max);
         String::from_utf8_lossy(&bytes[..n]).into_owned()
     };
-    let (mut temps, mut fans) = (Vec::new(), Vec::new());
+    let mut d = HwData::default();
     for i in 0..num_reading {
         let r = base.add(off_reading + i * size_reading);
-        let kind = read_unaligned(r as *const u32); // 1 = temperature, 3 = fan
-        if kind != 1 && kind != 3 {
+        let kind = read_unaligned(r as *const u32); // 1 = temperature, 3 = fan, 6 = clock
+        if !matches!(kind, 1 | 3 | 6) {
             continue;
         }
         let label = cstr(r.add(140), 128); // user label
         let unit = std::slice::from_raw_parts(r.add(268), 16);
         let value = read_unaligned(r.add(284) as *const f64) as f32;
-        if kind == 1 {
-            let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
-            let c = if f { (value - 32.0) / 1.8 } else { value };
-            temps.push(Reading { label, value: c, unit: "C" });
-        } else {
-            fans.push(Reading { label, value, unit: "rpm" });
+        match kind {
+            1 => {
+                let f = unit.iter().take_while(|&&b| b != 0).any(|&b| b == b'F');
+                let c = if f { (value - 32.0) / 1.8 } else { value };
+                d.temps.push(Reading { label, value: c, unit: "C" });
+            }
+            3 => d.fans.push(Reading { label, value, unit: "rpm" }),
+            _ if label.to_ascii_lowercase().starts_with("gpu clock") => {
+                d.gpu_mhz = Some(d.gpu_mhz.unwrap_or(0.0).max(value));
+            }
+            _ => {}
         }
     }
-    (!temps.is_empty() || !fans.is_empty()).then_some((temps, fans))
+    d.has_sensors().then_some(d)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,12 +486,12 @@ struct Wmi {
 }
 
 const WMI_NAMESPACES: [(&str, &str); 2] = [
-    ("ROOT\\LibreHardwareMonitor", "LibreHardwareMonitor"),
-    ("ROOT\\OpenHardwareMonitor", "OpenHardwareMonitor"),
+    ("ROOT\\LibreHardwareMonitor", "LHM (WMI)"),
+    ("ROOT\\OpenHardwareMonitor", "OHM (WMI)"),
 ];
 
 impl Wmi {
-    fn read(&mut self) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    fn read(&mut self) -> Option<HwData> {
         if self.svc.is_none() {
             if self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
                 return None;
@@ -495,52 +542,101 @@ impl Wmi {
         }
     }
 
-    fn query(&self, svc: &IWbemServices) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    fn query(&self, svc: &IWbemServices) -> Option<HwData> {
         let rows = wmi_rows(
             svc,
-            "SELECT Name, Value, Parent, SensorType FROM Sensor WHERE SensorType='Temperature' OR SensorType='Fan'",
-            &["Name", "Value", "Parent", "SensorType"],
+            "SELECT Name, Value, Parent, SensorType, Identifier FROM Sensor \
+             WHERE SensorType='Temperature' OR SensorType='Fan' OR SensorType='Clock'",
+            &["Name", "Value", "Parent", "SensorType", "Identifier"],
         )?;
-        let mut items: Vec<(String, String, f32, bool)> = rows
+        let items: Vec<RawSensor> = rows
             .into_iter()
             .filter_map(|r| {
-                Some((
-                    r[0].as_str()?.to_string(),
-                    r[2].as_str().unwrap_or("").to_string(),
-                    r[1].as_num()? as f32,
-                    r[3].as_str()? == "Fan",
-                ))
+                let name = r[0].as_str()?.to_string();
+                let parent = r[2].as_str().unwrap_or("");
+                let kind = match r[3].as_str()? {
+                    "Fan" => Kind::Fan,
+                    "Temperature" => Kind::Temp,
+                    "Clock" if parent.starts_with("/gpu") && name == "GPU Core" => Kind::GpuClock,
+                    _ => return None,
+                };
+                Some(RawSensor {
+                    id: r[4].as_str().unwrap_or("").to_string(),
+                    name,
+                    hardware: self.hw_names.get(parent).cloned().unwrap_or_default(),
+                    value: r[1].as_num()? as f32,
+                    kind,
+                })
             })
             .collect();
-        items.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        // Names like "Temperature" repeat across devices; prefix those with the device name.
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for it in &items {
-            *counts.entry(it.0.as_str()).or_default() += 1;
-        }
-        let (mut temps, mut fans) = (Vec::new(), Vec::new());
-        for (name, parent, value, is_fan) in &items {
-            let label = if counts[name.as_str()] > 1 {
-                match self.hw_names.get(parent) {
-                    Some(hw) => format!("{} {}", short_hw(hw), name),
-                    None => name.clone(),
-                }
-            } else {
-                name.clone()
-            };
-            if *is_fan {
-                fans.push(Reading { label, value: *value, unit: "rpm" });
-            } else {
-                temps.push(Reading { label, value: *value, unit: "C" });
-            }
-        }
         // A monitor app that exposes nothing (e.g. not elevated) shouldn't hide the ACPI fallback.
-        (!temps.is_empty() || !fans.is_empty()).then_some((temps, fans))
+        split_readings(items)
     }
 }
 
-fn short_hw(s: &str) -> String {
-    s.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Temp,
+    Fan,
+    /// A GPU's core/graphics clock (MHz)
+    GpuClock,
+}
+
+/// One reading from a hardware-monitor app, before labelling.
+pub struct RawSensor {
+    /// LHM sensor id, e.g. "/nvme/0/temperature/1" ("" when the source has none)
+    pub id: String,
+    pub name: String,
+    /// Device the sensor belongs to (e.g. "AMD Ryzen 9 7950X", "Nuvoton NCT6798D")
+    pub hardware: String,
+    /// °C for temperatures, rpm for fans, MHz for clocks
+    pub value: f32,
+    pub kind: Kind,
+}
+
+/// What a hardware-monitor source (HWiNFO, LHM, NVML) contributes to a snapshot.
+#[derive(Default)]
+pub struct HwData {
+    pub temps: Vec<Reading>,
+    pub fans: Vec<Reading>,
+    /// Busiest GPU's core clock in MHz
+    pub gpu_mhz: Option<f32>,
+}
+
+impl HwData {
+    fn has_sensors(&self) -> bool {
+        !self.temps.is_empty() || !self.fans.is_empty()
+    }
+}
+
+/// Sort into temperatures and fans. Names like "Temperature" or "Fan #1" repeat across
+/// devices, so those get the device name as a prefix. None if there are no temps/fans.
+pub fn split_readings(items: Vec<RawSensor>) -> Option<HwData> {
+    let mut d = HwData::default();
+    for kind in [Kind::Temp, Kind::Fan] {
+        // Consistent names (see names.rs), listed CPU, GPU, RAM, storage, board.
+        let mut rows: Vec<(&RawSensor, names::Named)> = items
+            .iter()
+            .filter(|it| it.kind == kind)
+            .map(|it| (it, names::classify(&it.id, &it.hardware, &it.name, it.kind)))
+            .collect();
+        // Within a group, the device's own sensors come before embedded-controller readings.
+        let ec = |it: &RawSensor| it.id.starts_with("/lpc/ec/");
+        rows.sort_by(|a, b| {
+            a.1.cat.cmp(&b.1.cat).then(ec(a.0).cmp(&ec(b.0))).then_with(|| names::natural_cmp(&a.0.id, &b.0.id))
+        });
+        let (sensors, named): (Vec<&RawSensor>, Vec<names::Named>) = rows.into_iter().unzip();
+        for (it, label) in sensors.into_iter().zip(names::finalize(&named)) {
+            match kind {
+                Kind::Fan => d.fans.push(Reading { label, value: it.value, unit: "rpm" }),
+                _ => d.temps.push(Reading { label, value: it.value, unit: "C" }),
+            }
+        }
+    }
+    for it in items.iter().filter(|it| it.kind == Kind::GpuClock) {
+        d.gpu_mhz = Some(d.gpu_mhz.unwrap_or(0.0).max(it.value));
+    }
+    d.has_sensors().then_some(d)
 }
 
 enum WVal {
@@ -622,10 +718,12 @@ type FnHandle = unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32;
 type FnName = unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> i32;
 type FnTemp = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
 type FnFan = unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32;
+type FnClock = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
 
 struct Nvml {
     get_temp: FnTemp,
     get_fan: Option<FnFan>,
+    get_clock: Option<FnClock>,
     devices: Vec<(String, NvmlDevice)>,
     _lib: HMODULE,
 }
@@ -651,6 +749,8 @@ impl Nvml {
             let get_temp: FnTemp = sym!(s!("nvmlDeviceGetTemperature"), FnTemp);
             // Optional: older drivers may lack it, and fanless cards return an error per call.
             let get_fan: Option<FnFan> = GetProcAddress(lib, s!("nvmlDeviceGetFanSpeed")).map(|p| std::mem::transmute::<_, FnFan>(p));
+            let get_clock: Option<FnClock> =
+                GetProcAddress(lib, s!("nvmlDeviceGetClockInfo")).map(|p| std::mem::transmute::<_, FnClock>(p));
             if init() != 0 {
                 return None;
             }
@@ -673,24 +773,33 @@ impl Nvml {
                 };
                 devices.push((label, d));
             }
-            Some(Self { get_temp, get_fan, devices, _lib: lib })
+            Some(Self { get_temp, get_fan, get_clock, devices, _lib: lib })
         }
     }
 
-    fn read(&self) -> (Vec<Reading>, Vec<Reading>) {
-        let (mut t, mut f) = (Vec::new(), Vec::new());
-        for (name, d) in &self.devices {
+    fn read(&self) -> HwData {
+        let mut out = HwData::default();
+        let several = self.devices.len() > 1;
+        for (i, (_, d)) in self.devices.iter().enumerate() {
+            // Same naming as everything else: "GPU" / "GPU Fan", numbered with several cards.
+            let gpu = if several { format!("GPU {}", i + 1) } else { "GPU".to_string() };
             let mut v = 0u32;
             if unsafe { (self.get_temp)(*d, 0, &mut v) } == 0 {
-                t.push(Reading { label: name.clone(), value: v as f32, unit: "C" });
+                out.temps.push(Reading { label: gpu.clone(), value: v as f32, unit: "C" });
             }
             if let Some(get_fan) = self.get_fan {
                 if unsafe { get_fan(*d, &mut v) } == 0 {
-                    f.push(Reading { label: format!("{name} fan"), value: v as f32, unit: "%" });
+                    out.fans.push(Reading { label: format!("{gpu} Fan"), value: v as f32, unit: "%" });
+                }
+            }
+            // NVML_CLOCK_GRAPHICS = 0
+            if let Some(get_clock) = self.get_clock {
+                if unsafe { get_clock(*d, 0, &mut v) } == 0 && v > 0 {
+                    out.gpu_mhz = Some(out.gpu_mhz.unwrap_or(0.0).max(v as f32));
                 }
             }
         }
-        (t, f)
+        out
     }
 }
 

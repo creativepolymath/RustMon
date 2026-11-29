@@ -26,10 +26,17 @@ and re-run the generator: `powershell -NoProfile -File assets\make_icon.ps1`.
   uptime, source and clock on one top line). In horizontal mode *Width* sets each column's width.
 - *Transparent background* makes the panel background see-through (only charts and text remain);
   clicks on the see-through parts pass to the window underneath.
+- **Sensor names** follow one scheme, device then part: *CPU*, *CPU CCD 1*, *GPU Hot Spot*, *RAM 2*,
+  *SSD Sensor 1*, *Board System*; *(EC)* marks a laptop embedded-controller reading. Devices are numbered
+  only when there are several (*SSD 1*, *SSD 2*). Rules live in `src/names.rs`.
 - **Sensors menu** lists every temperature and fan sensor found, with live values. Tick or untick
   each one to show or hide it; *Rescan now* probes all sources again immediately (they are also
   re-probed automatically every 10 s, so starting LibreHardwareMonitor later just works).
-  *Hide stopped fans* (on by default) hides 0 rpm readings, which are usually empty headers.
+  *Hide stopped fans while others spin* (on by default) hides 0 rpm readings, usually empty motherboard
+  headers; when every fan is idle they stay listed.
+- **Fans** each get an icon: grey and still when stopped, blue and spinning when running, faster at
+  higher rpm. The animation only runs while a fan spins and redraws just the icons (about 3% of one
+  core while animating, nothing when idle).
 
 Settings live in `%APPDATA%\RustMon\rustmon.ini`. `sensor_include` / `sensor_exclude` take
 comma-separated substrings to filter the temperature/fan lists, and `chart_height` sets the
@@ -40,6 +47,8 @@ height of the CPU/GPU/network charts (default 90). Restart after editing these.
 | Data | Source | Notes |
 |---|---|---|
 | CPU total / per core | PDH performance counters | Matches Task Manager |
+| CPU clock | PDH `Processor Frequency` × `% Processor Performance` | Task Manager's "Speed"; shown under the CPU % |
+| GPU clock | HWiNFO → LibreHardwareMonitor ("GPU Core") → NVML | Shown under the GPU %; hidden when no source is available |
 | GPU usage | PDH `GPU Engine` counters + DXCore | Any vendor (AMD / Intel / NVIDIA). Busiest hardware graphics adapter; NPUs and the software renderer are excluded |
 | NPU usage | PDH `GPU Engine` counters + DXCore + Device Manager | Same number Task Manager shows. AMD (no DXCore entry: compute-only adapter), Intel / Qualcomm (DXCore ML-only adapter). Chart hidden on PCs without an NPU |
 | Memory | `GlobalMemoryStatusEx` | |
@@ -53,7 +62,10 @@ For full temperatures and fans, run one of these in the background and RustMon p
 automatically (no restart needed):
 
 - [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (free, open source).
-  Run it as administrator; its WMI provider is on by default. Tip: Options → "Start minimized" + "Run on Windows startup".
+  Run it as administrator, then turn on **Options → Remote Web Server → Run**: LHM 0.9.6+ no longer has a
+  WMI provider, and RustMon reads `data.json` from that web server (port from LHM's settings, default 8085).
+  Older LHM versions are still read over WMI. Tip: Options → "Start minimized" + "Run on Windows startup".
+  The Fans section says what is missing (LHM not running, web server off, or no fans reported).
 - [HWiNFO](https://www.hwinfo.com/) with *Settings → Shared Memory Support* enabled.
 
 
