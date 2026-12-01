@@ -120,15 +120,21 @@ struct LhmConfig {
 impl LhmConfig {
     /// Reads `LibreHardwareMonitor.config` next to the exe (a .NET appSettings file).
     fn load(exe: &std::path::Path) -> Self {
-        let text = std::fs::read_to_string(exe.with_file_name("LibreHardwareMonitor.config")).unwrap_or_default();
+        Self::parse(&std::fs::read_to_string(exe.with_file_name("LibreHardwareMonitor.config")).unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
         let get = |key: &str| {
             let needle = format!("key=\"{key}\"");
             let line = text.lines().find(|l| l.contains(&needle))?;
             let v = line.split("value=\"").nth(1)?;
             Some(v[..v.find('"')?].to_string())
         };
+        // LHM saves the Options > Remote Web Server > Run tick as "runWebServerMenuItem"
+        // (only once it has been ticked, and only when LHM exits normally).
+        let on = |k: &str| get(k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         Self {
-            web_server: get("runWebServer").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            web_server: on("runWebServerMenuItem") || on("runWebServer"),
             ip: get("listenerIp").and_then(|v| v.parse().ok()),
             port: get("listenerPort").and_then(|v| v.parse().ok()).unwrap_or(8085),
         }
@@ -454,6 +460,20 @@ mod tests {
         assert_eq!((s[4].kind, s[4].value), (Kind::GpuClock, 2520.0)); // "GPU Memory" ignored
         let d = crate::sensors::split_readings(s).unwrap();
         assert_eq!((d.temps.len(), d.fans.len(), d.gpu_mhz), (1, 3, Some(2520.0)));
+    }
+
+    #[test]
+    fn reads_lhm_settings() {
+        let on = LhmConfig::parse(
+            "<appSettings>\n  <add key=\"runWebServerMenuItem\" value=\"true\" />\n  \
+             <add key=\"listenerIp\" value=\"127.0.0.1\" />\n  <add key=\"listenerPort\" value=\"8086\" />\n</appSettings>",
+        );
+        assert!(on.web_server);
+        assert_eq!((on.ip, on.port), (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 8086));
+        // As saved on this laptop: never ticked, so no key; "?" means "any address".
+        let off = LhmConfig::parse("<add key=\"listenerIp\" value=\"?\" />\n<add key=\"listenerPort\" value=\"8085\" />");
+        assert!(!off.web_server);
+        assert_eq!((off.ip, off.port), (None, 8085));
     }
 
     #[test]
